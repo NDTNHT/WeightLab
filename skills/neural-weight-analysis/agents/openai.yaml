@@ -1,0 +1,4 @@
+interface:
+  display_name: "Raw Neural Weight Analysis"
+  short_description: "Inspect raw tensor bytes and compare neural weights"
+  default_prompt: "Use $neural-weight-analysis to inspect a checkpoint slice and report its stored bytes, precision and numerical distribution."

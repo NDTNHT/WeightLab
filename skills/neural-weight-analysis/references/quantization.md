@@ -1,0 +1,29 @@
+# Quantization
+
+Use `checkpoint_summary` to establish the quantization method and block dimensions. Inspect both the payload and the scale grid in `tensor_inventory`. For supported F8_E4M3 and F8_E5M2 blocks, WeightLab multiplies stored values by the matching `_scale_inv` scale. The grid must cover the last two axes with ceiling division, retaining any expert prefix. Verify the checkpoint convention before interpreting decoded values.
+
+For an example with 128 × 128 blocks, row 129, column 5 maps to scale row 1, column 0. Issue these two `inspect_region` calls separately.
+
+```json
+{"region":{"name":"proj.weight","bounds":[[129,130],[5,6]]}}
+```
+
+```json
+{"region":{"name":"proj.weight_scale_inv","bounds":[[1,2],[0,1]]}}
+```
+
+For the decoded result call `tensor_preview` with `{"matrix":{"name":"proj.weight","rows":[129,130],"cols":[5,6]},"raw":false}`. Inspect block edges and any zero or anomalous scales. Equal payload bytes can decode differently when scales change.
+
+## Localize error
+
+Use `quantization_error` with a quantized base and a verified higher-precision source configured via `--reference`.
+
+```json
+{"name":"model.layers.0.mlp.experts.gate_proj.weight","reference_name":"model.layers.0.mlp.experts.gate_proj.weight","expert":0,"top":10}
+```
+
+Omit `expert` for a rank-two tensor. Prefer the configured block dimensions. If specifying `block_size`, state the grid used for analysis and distinguish it from the actual encoding grid. Check whether the two checkpoints share the same pre-quantization weights. Fine-tuning, adapter merges, permutations and different source revisions can all contribute to the observed error.
+
+Report overall error alongside the worst blocks and their coordinates. Compare absolute and relative error with reference magnitude and block size, especially on partial edges. A near-zero reference can exaggerate a relative error. Validate output effects separately using representative inputs.
+
+Without an aligned reference, report observable properties such as scale variation and stored zeros. Original rounding error cannot be recovered from the quantized payload alone. If the scale convention is unsupported, keep measurements in stored units. Integer and boolean storage is raw-only. Packed low-bit reconstruction and GGUF require other tooling.

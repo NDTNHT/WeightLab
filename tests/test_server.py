@@ -1,0 +1,226 @@
+import asyncio
+import json
+import sys
+
+import numpy as np
+import pytest
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+from safetensors.numpy import save_file
+
+from weightlab.checkpoint import Checkpoint
+from weightlab.demo import create
+from weightlab.experiments import Edit, Lab, Limits, Matrix, transform
+from weightlab.server import build
+
+PREFIX = "model.layers.0.mlp.experts."
+GATE = {"name": PREFIX + "gate_proj.weight", "expert": 0}
+
+
+@pytest.mark.parametrize("evaluation", [False, True])
+@pytest.mark.parametrize("transport", ["stdio", "inprocess"])
+def test_tool_suite(tmp_path, evaluation, transport):
+    root = tmp_path / "demo"
+    create(root)
+    captured = tmp_path / "captures"
+    captured.mkdir()
+    save_file(
+        {"prompt": np.ones((2, 4), dtype=np.float32)},
+        str(captured / "tokens.safetensors"),
+    )
+    db = tmp_path / "records.sqlite"
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=[
+            "-m",
+            "weightlab.server",
+            "--checkpoint",
+            str(root),
+            "--db",
+            str(db),
+            "--captures",
+            str(captured),
+            "--reference",
+            str(root),
+            *(["--evaluation"] if evaluation else []),
+        ],
+    )
+    original = (root / "model.safetensors").read_bytes()
+
+    async def exercise(names, call):
+        async def invoke(name, /, **kwargs):
+            result = await call(name, kwargs)
+            json.dumps(result, allow_nan=False)
+            names.discard(name)
+            return result
+
+        optional = {
+            "behavioral_contrast",
+            "expert_interaction",
+            "rank_candidates",
+            "paired_evaluation",
+        }
+        assert names & optional == (optional if evaluation else set())
+
+        assert (await invoke("checkpoint_summary"))["tensors"] == 4
+        assert len((await invoke("checkpoint_digest"))["content_sha256"]) == 64
+        await invoke(
+            "tensor_statistics", name=GATE["name"], bins=8, percentiles=[5, 95]
+        )
+        assert (await invoke("compare_layers"))["status_counts"] == {"compared": 4}
+        block = await invoke("quantization_error", **GATE, block_size=[2, 2])
+        assert block["global"]["rmse"] == 0
+        approx = await invoke("randomized_spectrum", **GATE, k=2)
+        assert approx["approximate"]
+        assert (await invoke("tensor_inventory", query="experts"))["total"] == 3
+        region = {"name": GATE["name"], "bounds": [[0, 2], [0, 3], [1, 4]]}
+        report = await invoke("inspect_region", region=region, offset=2, count=1)
+        assert report["preview"][0]["coordinates"] == [0, 0, 3]
+        assert report["next_offset"] == 3
+        diff = await invoke(
+            "compare_tensor_storage",
+            left=region,
+            right=dict(region, source="reference"),
+        )
+        assert diff["changed_elements"] == 0
+        assert (
+            len((await invoke("tensor_preview", matrix=GATE, raw=True))["hex_bytes"])
+            == 128
+        )
+        assert (await invoke("matrix_stats", matrix=GATE))["elements"] == 24
+        await invoke("matrix_spectrum", matrix=GATE, k=2)
+        proposal = {
+            "matrix": GATE,
+            "edit": {"operation": "row", "factor": 0.98, "index": 1},
+            "hypothesis": "sensitivity",
+        }
+        assert (await invoke("propose_patch", **proposal))["patch"] is None
+        assert not db.exists()
+        patch = (await invoke("propose_patch", persist=True, **proposal))["patch"]
+        assert (await invoke("verify_patch", patch=patch))["original_matches"]
+        candidate = dict(GATE, patch=patch)
+        assert (
+            await invoke(
+                "compare_matrices",
+                reference=GATE,
+                candidate=candidate,
+                inputs={"name": "prompt"},
+            )
+        )["outputs"]["rmse"] > 0
+        await invoke(
+            "expert_replay",
+            gate=candidate,
+            up=dict(GATE, name=PREFIX + "up_proj.weight"),
+            down=dict(GATE, name=PREFIX + "down_proj.weight"),
+            inputs={"name": "prompt"},
+            neuron=1,
+            factor=0,
+        )
+        await invoke(
+            "analyze_capture", analysis="activation", observed={"name": "prompt"}
+        )
+        await invoke("activation_summary", activations=[[1, 0]])
+        await invoke("activation_contrast", observed=[[1], [2]], reference=[[0], [0]])
+        await invoke("routing_summary", probabilities=[[0.8, 0.2]], k=1)
+        if evaluation:
+            await invoke("behavioral_contrast", success=[[1], [2]], failure=[[0], [0]])
+            x, y = [True, False], [True, True]
+            scores = await invoke(
+                "paired_evaluation", baseline=x, edited=y, split="development"
+            )
+            assert scores["repaired"] == 1
+            await invoke(
+                "expert_interaction",
+                baseline=x,
+                a=x,
+                b=y,
+                both=y,
+                split="development",
+            )
+            await invoke(
+                "rank_candidates",
+                baseline=x,
+                candidates={"a": y},
+                domains=["math", "logic"],
+                split="development",
+            )
+        record = await invoke(
+            "save_evidence",
+            level="storage",
+            question="demo",
+            results=report,
+        )
+        assert len((await invoke("search_evidence", query="demo"))["records"]) == 1
+        await invoke("read_record", record_id=record["id"])
+        comparison = await invoke("compare_records", record_ids=[patch, record["id"]])
+        assert not comparison["records"][1]["comparable"]
+        assert not names
+        return patch
+
+    async def run_stdio():
+        async with (
+            stdio_client(params) as (reader, writer),
+            ClientSession(reader, writer) as client,
+        ):
+            await client.initialize()
+            names = {tool.name for tool in (await client.list_tools()).tools}
+
+            async def call(name, kwargs):
+                result = await client.call_tool(name, kwargs)
+                assert not result.isError, result.content
+                return result.structuredContent
+
+            return await exercise(names, call)
+
+    async def run_local():
+        server = build(
+            Lab(Checkpoint(root), db, Checkpoint(root)),
+            Checkpoint(captured),
+            evaluation=evaluation,
+        )
+        tools = await server.list_tools()
+        assert {t.name for t in tools if not t.annotations.readOnlyHint} == {
+            "propose_patch",
+            "save_evidence",
+        }
+
+        async def call(name, kwargs):
+            _, result = await server.call_tool(name, kwargs)
+            return result
+
+        return await exercise({t.name for t in tools}, call)
+
+    if transport == "stdio":
+        patch = asyncio.run(asyncio.wait_for(run_stdio(), 40))
+    else:
+        # FastMCP dispatches these CPU-only handlers synchronously. Exercise
+        # argument validation and serialization even on hosts without sockets.
+        with pytest.raises(StopIteration) as finished:
+            run_local().send(None)
+        patch = finished.value.value
+    lab = Lab(Checkpoint(root), db)
+    assert lab.read(Matrix(**GATE, patch=patch)).shape == (6, 4)
+    with pytest.raises(ValueError, match="exact"):
+        lab.read(Matrix(**dict(GATE, expert=1), patch=patch))
+    assert (root / "model.safetensors").read_bytes() == original
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"operation": "scale"},
+        {"operation": "row", "index": 0},
+        {"operation": "column", "index": 1},
+        {"operation": "weight", "index": 0, "column": 0},
+        {"operation": "singular", "index": 0},
+        {"operation": "rank_one", "left": [1, 0], "right": [0, 1]},
+    ],
+)
+def test_budget(args):
+    a = np.diag([2.0, 1.0])
+    edit = Edit(**args, factor=0.01 if args["operation"] == "rank_one" else 0.99)
+    b, r = transform(a, edit, Limits())
+    assert r["changed"] and not np.array_equal(a, b)
+    with pytest.raises(ValueError, match="exceeds"):
+        transform(a, edit, Limits(changed=0))
+    np.testing.assert_array_equal(a, np.diag([2.0, 1.0]))
