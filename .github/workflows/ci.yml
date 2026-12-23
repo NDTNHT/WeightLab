@@ -31,4 +31,5 @@ jobs:
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
         run: |
           uv pip install torch --index-url https://download.pytorch.org/whl/cpu
-          uv run --no-sync pytest -q tests/test_runtime.py
+          uv run --no-sync python -c "import torch; print(torch.__version__)"
+          uv run --no-sync pytest -q -rs tests/test_runtime.py tests/test_causal.py

@@ -427,7 +427,7 @@ def build(lab: Lab, captures=None, *, evaluation=False):
     def search_evidence(
         query: str = "", limit: Annotated[int, Field(ge=1, le=20)] = 5
     ) -> dict[str, object]:
-        """Search local evidence and patch previews by text, kind or ID for this checkpoint."""
+        """Search local records by text, kind or ID for this checkpoint."""
         return {"records": lab.search(query, limit)}
 
     @server.tool(annotations=READ)
@@ -453,7 +453,22 @@ def build(lab: Lab, captures=None, *, evaluation=False):
     for tool in behavior.ANALYSIS_TOOLS:
         server.add_tool(tool, annotations=READ)
     if evaluation:
-        for tool in behavior.EVALUATION_TOOLS:
+        from . import causal, controls, decisions, manifests, semantic, tracing
+
+        manifests.register(server, lab, READ, SAVE)
+        tracing.register(server, captures, READ)
+
+        for tool in (
+            *behavior.EVALUATION_TOOLS,
+            decisions.answer_position_bias,
+            decisions.decision_boundary_sensitivity,
+            tracing.representation_invariance,
+            tracing.layerwise_semantic_margin,
+            causal.counterfactual_patch,
+            causal.expert_causal_contribution,
+            controls.random_control_distribution,
+            semantic.semantic_answer_consistency,
+        ):
             server.add_tool(tool, annotations=READ)
     return server
 
@@ -466,7 +481,7 @@ def main():
     parser.add_argument(
         "--evaluation",
         action="store_true",
-        help="Also expose optional tools for labeled outcomes, graded comparisons and candidate ranking",
+        help="Enable behavioral evaluation, manifest and outcome storage, tracing and matched controls",
     )
     parser.add_argument(
         "--db", type=Path, default=Path.home() / ".weightlab" / "experiments.sqlite3"

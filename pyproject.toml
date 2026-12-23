@@ -16,6 +16,8 @@ dependencies = [
 
 [project.scripts]
 weightlab = "weightlab.server:main"
+weightlab-run = "weightlab.runner:main"
+weightlab-scan = "weightlab.expert_scan:main"
 
 [build-system]
 requires = ["hatchling>=1.27"]

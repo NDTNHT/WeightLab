@@ -1,5 +1,7 @@
 # Experiments and records
 
+For versioned plans, matched correctness grades and JSON export, see [Track a paired evaluation](manifests.md).
+
 ## Preview only
 
 Use a finite, clean base matrix. Check its selected shape and index origin. Express the intended intervention, hypothesis and explicit limits in `propose_patch`. These example limits illustrate the demo and do not set universal safety thresholds.

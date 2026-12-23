@@ -1,6 +1,8 @@
 import asyncio
 import json
+import re
 import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -25,13 +27,19 @@ def test_tool_suite(tmp_path, evaluation, transport):
     captured = tmp_path / "captures"
     captured.mkdir()
     save_file(
-        {"prompt": np.ones((2, 4), dtype=np.float32)},
+        {
+            "prompt": np.ones((2, 4), dtype=np.float32),
+            "trace.clean": np.array([[[3.0, 1.0]], [[3.0, 1.0]]]),
+            "trace.variant": np.array([[[1.0, 3.0]], [[3.0, 1.0]]]),
+            "trace.head": np.eye(2),
+        },
         str(captured / "tokens.safetensors"),
     )
     db = tmp_path / "records.sqlite"
     params = StdioServerParameters(
         command=sys.executable,
         args=[
+            *(["-I"] if sys.flags.isolated else []),
             "-m",
             "weightlab.server",
             "--checkpoint",
@@ -54,12 +62,29 @@ def test_tool_suite(tmp_path, evaluation, transport):
             names.discard(name)
             return result
 
+        guides = (
+            Path(__file__).resolve().parents[1]
+            / "skills/neural-weight-analysis/references"
+        )
+        examples = {}
+        for guide in ("decisions", "semantic", "tracing", "controls", "causal"):
+            text = (guides / f"{guide}.md").read_text(encoding="utf-8")
+            for block in re.findall(r"```json\s+(.*?)```", text, re.DOTALL):
+                examples.update(json.loads(block))
+        assert len(examples) == 8
         optional = {
+            *examples,
+            "capture_representation_invariance",
+            "capture_layerwise_semantic_margin",
+            "save_manifest",
+            "save_outcomes",
+            "export_experiment",
             "behavioral_contrast",
             "expert_interaction",
             "rank_candidates",
             "paired_evaluation",
         }
+        assert len(names) == (41 if evaluation else 24)
         assert names & optional == (optional if evaluation else set())
 
         assert (await invoke("checkpoint_summary"))["tensors"] == 4
@@ -128,6 +153,70 @@ def test_tool_suite(tmp_path, evaluation, transport):
         await invoke("activation_contrast", observed=[[1], [2]], reference=[[0], [0]])
         await invoke("routing_summary", probabilities=[[0.8, 0.2]], k=1)
         if evaluation:
+            manifest = await invoke(
+                "save_manifest",
+                manifest={
+                    "patch": patch,
+                    "model_revision": "v1",
+                    "tokenizer_revision": "t1",
+                    "dataset": "math",
+                    "dataset_revision": "v2",
+                    "split": "test",
+                    "seed": 10,
+                    "precision": "fp32",
+                    "grading_rule": "exact",
+                    "item_ids": ["q1"],
+                },
+            )
+            saved = await invoke(
+                "save_outcomes",
+                manifest_id=manifest["manifest_id"],
+                grades={"q1": {"baseline": False, "edited": True}},
+            )
+            bundle = await invoke(
+                "export_experiment",
+                manifest_id=manifest["manifest_id"],
+                outcome_id=saved["outcome_id"],
+            )
+            assert bundle["patch_recipe"]["target"]["name"] == GATE["name"]
+            assert bundle["outcomes"]["summary"]["repaired"] == 1
+            traces = {
+                "blocks": [4, 9],
+                "item_ids": ["q"],
+                "clean": "trace.clean",
+                "variant": "trace.variant",
+            }
+            shift = await invoke(
+                "capture_representation_invariance",
+                **traces,
+                clean_margins=[1],
+                variant_margins=[-1],
+                transformation="rotation",
+            )
+            assert shift["mean_final_margin_delta"] == -2
+            margin = await invoke(
+                "capture_layerwise_semantic_margin",
+                **traces,
+                head="trace.head",
+                correct=["red"],
+                clean_order=[["red", "blue"]],
+                variant_order=[["blue", "red"]],
+                normalization="rmsnorm",
+            )
+            assert margin["layers"][1]["lost_lead"] == 1
+            assert shift["capture_checkpoint"] == margin["capture_checkpoint"]
+            for name, arguments in examples.items():
+                report = await invoke(name, **arguments)
+                assert report
+                if name == "random_control_distribution":
+                    compared = await invoke(
+                        name,
+                        **arguments,
+                        experiment_id=report["experiment_id"],
+                        target_outcome=1,
+                        control_outcomes={c["id"]: 0 for c in report["controls"]},
+                    )
+                    assert compared["comparison"]["empirical_upper_tail"] == 0
             await invoke("behavioral_contrast", success=[[1], [2]], failure=[[0], [0]])
             x, y = [True, False], [True, True]
             scores = await invoke(
@@ -187,6 +276,7 @@ def test_tool_suite(tmp_path, evaluation, transport):
         assert {t.name for t in tools if not t.annotations.readOnlyHint} == {
             "propose_patch",
             "save_evidence",
+            *(["save_manifest", "save_outcomes"] if evaluation else []),
         }
 
         async def call(name, kwargs):

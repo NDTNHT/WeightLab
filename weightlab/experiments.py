@@ -296,7 +296,10 @@ class Lab:
         entries = []
         baseline, base_context = {}, {}
         for key in record_ids:
-            entry, values, context = _comparison_entry(key, *self._verified_record(key))
+            record = self._verified_record(key)
+            if record[0] in {"manifest", "outcomes"}:
+                raise ValueError("Use export_experiment for manifests and outcomes")
+            entry, values, context = _comparison_entry(key, *record)
             if not entries:
                 baseline, base_context = values, context
             else:

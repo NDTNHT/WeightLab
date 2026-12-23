@@ -149,7 +149,7 @@ For another stdio MCP client, use the virtual environment's Python executable as
 | `--reference DIR` | Second checkpoint for aligned comparisons |
 | `--captures DIR` | Named SafeTensors observations from an external inference run |
 | `--db FILE` | SQLite records, defaulting to `~/.weightlab/experiments.sqlite3` |
-| `--evaluation` | Enable four additional tools for externally graded outcomes |
+| `--evaluation` | Enable 17 additional tools for evaluation, tracing and experiment records (41 total) |
 
 **Privacy.** A connected agent can request weights and captures. Its provider may receive tool results. Choose a trusted client and keep the database outside all checkpoint and capture directories. Inspection and previews leave the database untouched.
 
@@ -189,7 +189,27 @@ The default server exposes 24 tools. Each guide includes request examples and ch
 
 To measure activation drift, use matched observations from the same module and token positions. The optional [PyTorch helpers](weightlab/runtime.py) capture outputs from an existing eager inference process. `activation_contrast` accepts paired observed and reference rows. `behavioral_contrast` requires success and failure labels. For routing, supply full normalized probabilities before top-k selection.
 
-Weight differences alone cannot establish model quality. With `--evaluation`, WeightLab adds `behavioral_contrast`, `paired_evaluation`, `expert_interaction` and `rank_candidates`. Run and grade examples externally. Join results by unique item ID before passing score arrays in identical order. Reserve untouched examples for a final check after selecting a candidate.
+Weight differences alone cannot establish model quality. Alongside the diagnostics below, `--evaluation` enables `behavioral_contrast`, `paired_evaluation`, `expert_interaction` and `rank_candidates`. Run and grade examples externally. Join results by unique item ID before passing score arrays in identical order. Reserve untouched examples for a final check after selecting a candidate.
+
+### Behavioral diagnostics (`--evaluation`)
+
+The evaluation flag enables 17 additional tools (41 total). Use the inner object under each tool name in the examples as its MCP arguments.
+
+| Question | Tool | Example |
+| --- | --- | --- |
+| Does the choice follow a label, position or semantic answer? | `answer_position_bias`, `decision_boundary_sensitivity` | [Decisions](skills/neural-weight-analysis/references/decisions.md) |
+| Where do matched representations and margins diverge? | `representation_invariance`, `layerwise_semantic_margin` | [Tracing](skills/neural-weight-analysis/references/tracing.md) |
+| Does restoring a component or changing expert strength help? | `counterfactual_patch`, `expert_causal_contribution` | [Interventions](skills/neural-weight-analysis/references/causal.md) |
+| Is an edit unusual among comparable perturbations? | `random_control_distribution` | [Controls](skills/neural-weight-analysis/references/controls.md) |
+| Can I trace without sending hidden states in JSON? | `capture_representation_invariance`, `capture_layerwise_semantic_margin` with `--captures` | [Tracing](skills/neural-weight-analysis/references/tracing.md) |
+| Which evaluation produced these grades? | `save_manifest`, `save_outcomes`, `export_experiment` | [Experiment records](skills/neural-weight-analysis/references/manifests.md) |
+| Does the answer survive removing choice labels? | `semantic_answer_consistency` | [Semantic grading](skills/neural-weight-analysis/references/semantic.md) |
+
+Use a fixed scoring rule: correct semantic candidate score minus the highest competing score. Map labels back to answers separately for each presentation. Keep the tokenizer, sequence scoring and normalization consistent. Compare matched questions, then confirm any selected intervention on new questions. An intermediate readout is a diagnostic, not a calibrated prediction.
+
+To track a paired evaluation, save the plan before running it. Keep the returned `manifest_id` with the external results. Save one baseline and one edited correctness flag per planned item, then export the report using both record IDs. The two save tools write to the configured SQLite database; export returns JSON to the client without writing a file. Use `paired_evaluation` instead for an unsaved analysis.
+
+Run model forwards and temporary hooks in your trusted inference process. WeightLab does not load arbitrary model code, run submitted programs or modify the checkpoint. Obtain program results from an independent isolated verifier.
 
 ## Development
 
@@ -198,3 +218,24 @@ See [Contributing](CONTRIBUTING.md) for the test suite, packaging commands and i
 ## License
 
 WeightLab is distributed under the [MIT License](LICENSE).
+
+## Scan main-language experts
+
+`weightlab-scan CHECKPOINT run-scan --start 0 --count 256 --factor 0.9` reads every routed projection, one expert at a time (about 60 GiB of reads for Swift-Qwen4). Use a new directory outside the model. Requires the model.language_model layout with expert-first, contiguous gate then up halves and a separate down tensor. Verify packing before interpreting the halves. No MTP or shared experts are included.
+
+Each router independently receives two consecutive windows of raw embedding rows (default IDs 0–255 and 256–511). The scan scales each logit separately in FP64, breaking ties by lower index. The ten candidates in report.json are ranked only by first-window top-k set changes, then layer and expert ID. The second window is a descriptive check, not independent task validation. Negative logits can move into the set. No contextual forward pass, adapters or routing corrections are applied.
+
+- layers.csv: entropy in bits over all top-k slots, distinct experts selected, sums of changes across individual interventions, weight and norm statistics.
+- experts.csv: selections, set and winner changes, full Frobenius norms and closest same-layer peer by cosine of hidden-coordinate L2 profiles (over intermediate channels; blank for undefined). This ignores sign and channel ordering; high similarity does not establish equivalent functions or safe pruning.
+
+## Offline router experiments
+
+Use a new output path outside the checkpoint. Example for matching Swift-Qwen4 tensor names:
+
+```sh
+weightlab-run CHECKPOINT run-router --router model.language_model.layers.0.mlp.gate.weight --embedding model.language_model.embed_tokens.weight --tokens 0 1 2 3 4 5 6 7 8 9
+```
+
+The example uses the main language model. The similarly named `mtp.layers.0.mlp.gate.weight` belongs to the auxiliary multi-token predictor. Check `baseline_selections` before interpreting an unchanged routing set: a row may never have been selected.
+
+This is a component probe, not text inference. It feeds selected raw embedding rows directly into a bias-free router, with no tokenizer, attention, normalization, adapters or routing corrections. It scales expert 0 by 0.9 and compares eight distinct seeded random row interventions matched by weight-change L2 norm (not activation shift). Controls may reverse a smaller row. Change --expert, --factor, --top-k, --seed and --controls as needed. Scores are raw logits; ties favor smaller indices. Grades measure top-k set preservation relative to baseline, never task accuracy. Each run writes report.json, records.sqlite and captures/router.safetensors. Keep these local: captures include embedding vectors.

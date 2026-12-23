@@ -5,7 +5,7 @@ description: Use WeightLab MCP to inspect SafeTensors weights and raw bytes, com
 
 # Raw neural weight analysis
 
-Answer the user's research question at the narrowest scope that supports it. For inspection, leave weights and evidence records unchanged. A preview ends with the budget report. Persist a patch or finding only when the user requests that specific save.
+Answer the user's research question at the narrowest scope that supports it. For inspection, leave weights and evidence records unchanged. A preview ends with the budget report. Persist a patch, finding, manifest or outcome set only when the user requests that specific save.
 
 ## Establish the selection
 
@@ -31,6 +31,13 @@ Read the linked guide for the task at hand. Examples show complete tool argument
 | What would a local edit change? | `propose_patch` with explicit limits and `persist=false` | [Experiments](references/experiments.md) |
 | How do saved findings compare? | `search_evidence`, `read_record`, `compare_records` | [Records](references/experiments.md) |
 | Do the measurements support a behavioral claim? | Check matched outcomes and available evaluation tools | [Interpretation](references/interpretation.md) |
+| Does the choice follow a label, position or semantic answer? | `answer_position_bias`, `decision_boundary_sensitivity` | [Decisions](references/decisions.md) |
+| Where do matched representations and margins diverge? | `representation_invariance`, `layerwise_semantic_margin` | [Tracing](references/tracing.md) |
+| Does restoring a component or changing expert strength help? | `counterfactual_patch`, `expert_causal_contribution` | [Interventions](references/causal.md) |
+| Is an edit unusual among comparable perturbations? | `random_control_distribution` | [Controls](references/controls.md) |
+| Does the answer survive removing choice labels? | `semantic_answer_consistency` | [Semantic grading](references/semantic.md) |
+
+The last five rows require --evaluation. For local hidden states, use `capture_representation_invariance` or `capture_layerwise_semantic_margin` with --captures rather than sending arrays. For a requested tracked evaluation use [manifest and outcome records](references/manifests.md): `save_manifest` before evaluation, `save_outcomes` with that exact ID and `export_experiment` with both IDs. These tools require --evaluation. Example JSON is keyed by tool name; pass its value as arguments. Preserve the item-to-answer mapping through each prompt variant, and test proposed mechanisms with matched controls before drawing causal conclusions.
 
 ## Report the result
 
