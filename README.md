@@ -194,3 +194,7 @@ Weight differences alone cannot establish model quality. With `--evaluation`, We
 ## Development
 
 See [Contributing](CONTRIBUTING.md) for the test suite, packaging commands and instructions for reporting bugs with synthetic data.
+
+## License
+
+WeightLab is distributed under the [MIT License](LICENSE).
