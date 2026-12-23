@@ -48,8 +48,6 @@ def server(cp):
 
 
 def complete_local(coroutine):
-    # Like test_server's in-process path, these FastMCP handlers complete
-    # synchronously. Fail if a handler starts awaiting external I/O.
     with pytest.raises(StopIteration) as finished:
         coroutine.send(None)
     return finished.value.value

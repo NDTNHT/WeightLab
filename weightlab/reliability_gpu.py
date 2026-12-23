@@ -3,25 +3,24 @@
 import time
 
 import torch
-from tokenizers import Tokenizer
 
 from .checkpoint import Checkpoint
 from .confirm_gpu import save
-from .reliability import SKIPS, TEMPS, THRESHOLD, N, items, prompt, summarize
-from .swift_prefill import DEV, LANG, Shards, config, forward, m
+from .reliability import TEMPS, THRESHOLD, items, prompt, summarize
+from .swift_prefill import LANG, m, setup
+from .swift_settings import single_tokens
 
 
 def decode(shards, c, hidden):
-    # Unrestricted FP32 argmax. Keep only one output projection tile on device.
     with torch.device("meta"):
         mixer = m.Qwen4MoeTextGatedResidual(c, use_combine=False)
     mixer = shards.fill(mixer, LANG + "hyper_connection_mixer.")
-    x = mixer(hidden.to(DEV)).float()
+    x = mixer(hidden.to(shards.device)).float()
     weights = shards.get("lm_head.weight")
-    best = torch.full((len(x),), -torch.inf, device=DEV)
-    ids = torch.zeros(len(x), dtype=torch.long, device=DEV)
+    best = torch.full((len(x),), -torch.inf, device=shards.device)
+    ids = torch.zeros(len(x), dtype=torch.long, device=shards.device)
     for offset in range(0, len(weights), 8192):
-        w = weights[offset : offset + 8192].to(DEV).float()
+        w = weights[offset : offset + 8192].to(shards.device).float()
         scores = torch.nn.functional.linear(x, w)
         if not scores.isfinite().all():
             raise ArithmeticError("Nonfinite vocabulary scores")
@@ -31,88 +30,79 @@ def decode(shards, c, hidden):
     return ids.tolist()
 
 
-def inputs(tok, rows):
-    groups = {f"order{i}": [prompt(row, i) for row in rows] for i in range(4)}
+def inputs(shards, tok, rows):
+    groups = {
+        f"order{i}": [prompt(row, i, options=shards.options) for row in rows]
+        for i in range(4)
+    }
     for mode in ("lines", "no_cue", "direct"):
-        groups[mode] = [prompt(row, mode=mode) for row in rows]
+        groups[mode] = [prompt(row, mode=mode, options=shards.options) for row in rows]
     seq = []
     for group in groups.values():
-        seq.extend(tok.encode(s, add_special_tokens=False).ids for s in group)
-    if len(seq) != 7 * N or N % 16 or not all(0 < len(v) <= 96 for v in seq):
-        raise ValueError("Unexpected batch dimensions")
-    for ch in "ABCD0123456789":
-        if len(tok.encode(ch, add_special_tokens=False).ids) != 1:
-            raise ValueError("Expected single token labels and digits")
-    ids = torch.tensor([v + [248044] * (96 - len(v)) for v in seq])
-    ends = torch.tensor([len(v) - 1 for v in seq])
+        seq.extend(shards.options.encode(tok, group))
+    single_tokens(tok, "ABCD0123456789")
+    ids, ends = shards.inputs(seq, tok)
     return ids, ends, list(groups)
 
 
 @torch.inference_mode()
-def evaluate(root, output):
+def evaluate(root, output, *, options=None):
     start = time.monotonic()
     cp = Checkpoint(root)
-    if (
-        cp.identity
-        != "c22f21a0ad67c6e1b71e910908eb8a630922c588c696f2c4bf6843d172f13b91"
-    ):
-        raise ValueError("Wrong snapshot")
-    torch.set_num_threads(4)
-    rows = items()
-    tok = Tokenizer.from_file(str(root / "tokenizer-compat/tokenizer.json"))
-    ids, ends, names = inputs(tok, rows)
-    labels = [tok.encode(v, add_special_tokens=False).ids[0] for v in "ABCD"]
+    shards, c, tok = setup(cp, options)
+    opts = shards.options
+    opts.observed(c, reliability=True)
+    rows = items(opts.reliability_per_family)
+    n = len(rows)
+    ids, ends, names = inputs(shards, tok, rows)
+    labels = single_tokens(tok)
     output.mkdir(parents=True, exist_ok=False)
     save(
         output / "protocol.json",
         {
             "items": rows,
             "modes": names,
-            "blocks": SKIPS,
+            "blocks": opts.bypass_layers,
             "threshold": THRESHOLD,
             "temperature_grid": TEMPS,
-            "edit": [13, 27, 0.9],
+            "edit": [opts.layer, opts.expert, opts.factor],
             "checkpoint": cp.identity,
-            "gpu": torch.cuda.get_device_name(0),
+            **shards.metrics(),
             "torch": str(torch.__version__),
         },
     )
-    shards = Shards(cp)
-    c = config(root)
-    rope = m.Qwen4MoeTextRotaryEmbedding(c).to(DEV)
+    rope = m.Qwen4MoeTextRotaryEmbedding(c).to(shards.device)
     head = shards.head(c, labels)
-    emb = shards.get(LANG + "embed_tokens.weight")
-    states = [emb[v].repeat(1, 1, 4) for v in ids.split(N)]
-    at = torch.arange(N), ends[:N]
+    states = [shards.initial(v) for v in ids.split(n)]
+    at = torch.arange(n), ends[:n]
     branches = {}
     lens = []
     for i in range(c.num_hidden_layers):
         layer = shards.layer(c, i)
         old = states[0]
         for j in range(len(states)):
-            tokens = ids[j * N : (j + 1) * N]
-            states[j] = forward(layer, rope, states[j], tokens, False)[0]
+            tokens = ids[j * n : (j + 1) * n]
+            states[j] = shards.forward(layer, rope, states[j], tokens, False)[0]
         canonical = states[0]
         for name, x in list(branches.items()):
-            branches[name] = forward(layer, rope, x, ids[:N], False)[0]
-        if i == 13:
-            row = layer.mlp.gate.weight[27]
+            branches[name] = shards.forward(layer, rope, x, ids[:n], False)[0]
+        if i == opts.layer:
+            row = layer.mlp.gate.weight[opts.expert]
             prior = row.clone()
             try:
-                row.copy_(prior.float() * 0.9)
-                branches["global"] = forward(layer, rope, old, ids[:N], False)[0]
+                row.copy_(prior.float() * opts.factor)
+                branches["global"] = shards.forward(layer, rope, old, ids[:n], False)[0]
             finally:
                 row.copy_(prior)
             del row
             branches["last_only"] = canonical.clone()
             branches["last_only"][at] = branches["global"][at]
-        if i in SKIPS:
-            # Replace only the final valid position by its input, not the entire sequence.
+        if i in opts.bypass_layers:
             branches[f"bypass{i}"] = canonical.clone()
             branches[f"bypass{i}"][at] = old[at]
-        if i == 35:
+        if i == opts.layer:
             branches["sham"] = canonical.clone()
-        lens.append(head(canonical[at].to(DEV)).cpu().tolist())
+        lens.append(head(canonical[at].to(shards.device)).cpu().tolist())
         del layer, old
         if i % 5 == 4:
             print(
@@ -120,16 +110,17 @@ def evaluate(root, output):
             )
     scores = {}
     for j, name in enumerate(names[:-1]):
-        pos = torch.arange(N), ends[j * N : (j + 1) * N]
-        scores[name] = head(states[j][pos].to(DEV)).cpu().tolist()
+        pos = torch.arange(n), ends[j * n : (j + 1) * n]
+        scores[name] = head(states[j][pos].to(shards.device)).cpu().tolist()
     for name, x in branches.items():
-        scores[name] = head(x[at].to(DEV)).cpu().tolist()
+        scores[name] = head(x[at].to(shards.device)).cpu().tolist()
     if scores["sham"] != scores["order0"] or lens[-1] != scores["order0"]:
         raise ValueError("Readout or sham mismatch")
-    ids_out = decode(shards, c, states[-1][torch.arange(N), ends[-N:]])
+    ids_out = decode(shards, c, states[-1][torch.arange(n), ends[-n:]])
     if Checkpoint(root).identity != cp.identity:
         raise ValueError("Checkpoint changed")
     data = {
+        "per_family": opts.reliability_per_family,
         "items": rows,
         "scores": scores,
         "direct_ids": ids_out,
@@ -139,7 +130,7 @@ def evaluate(root, output):
     summary = summarize(data)
     summary.update(
         seconds=time.monotonic() - start,
-        peak_mib=torch.cuda.max_memory_allocated() / 2**20,
+        **shards.metrics(),
     )
     save(output / "predictions.json", data)
     save(output / "summary.json", summary)

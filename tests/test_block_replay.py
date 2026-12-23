@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from weightlab.block_replay import SWIFT_ID, ReplayPlan, replay, temporary_edit
+from weightlab.block_replay import ReplayPlan, replay, temporary_edit
 from weightlab.checkpoint import decoder_depth
 from weightlab.job_worker import parse_options
 from weightlab.jobs import Jobs
@@ -111,7 +111,7 @@ def test_residual_positions(scope, value):
         {"bounds": [[0, 1, 2]]},
         {"tensor": "../weight"},
         {"count": 0},
-        {"count": 33},
+        {"count": 257},
         {"scope": "last"},
         {"operation": "residual"},
         {"path": "foo"},
@@ -134,8 +134,11 @@ def test_invalid_options(params):
 def test_preflight_and_authorization(tmp_path):
     prefix = "model.language_model.layers."
     cp = SimpleNamespace(
-        identity=SWIFT_ID,
-        config={"text_config": {"num_hidden_layers": 14}},
+        identity="arbitrary",
+        config={
+            "model_type": "qwen4_moe",
+            "text_config": {"num_hidden_layers": 14, "ple_layer_ids": [2]},
+        },
         root=tmp_path / "model",
         tensors={
             f"{prefix}{i}.mlp.gate.weight": SimpleNamespace(
@@ -169,13 +172,15 @@ def test_preflight_and_authorization(tmp_path):
         with pytest.raises(ValueError):
             m.start("block_replay", {**opt, **invalid})
     assert not m.listing()["jobs"]
-    with pytest.raises(ValueError, match="8,388,608"):
+    with pytest.raises(ValueError, match="4,000,000"):
         ReplayPlan(block=1, tensor="mlp.experts.down_proj", value=0.1).selection(
             (256, 2048, 512)
         )
-    cp.identity = "wrong"
+    cp.identity = "another"
+    assert m.catalog()["experiments"]["block_replay"]["enabled"]
+    del cp.config["model_type"]
     assert not m.catalog()["experiments"]["block_replay"]["enabled"]
-    with pytest.raises(ValueError, match="Swift"):
+    with pytest.raises(ValueError, match="model_type"):
         m.start("block_replay", opt)
 
 
@@ -196,7 +201,11 @@ def test_dynamic_depth(n):
         )
         == n
     )
-    cp = SimpleNamespace(identity=SWIFT_ID, config=config, tensors=dict.fromkeys(names))
+    config["model_type"] = "qwen4_moe"
+    config["text_config"]["ple_layer_ids"] = [1]
+    cp = SimpleNamespace(
+        identity="arbitrary", config=config, tensors=dict.fromkeys(names)
+    )
     assert ReplayPlan(block=n - 1, operation="residual", value=1).preflight(cp) == n
     with pytest.raises(ValueError, match="decoder block"):
         ReplayPlan(block=n, operation="residual", value=0).preflight(cp)
@@ -221,7 +230,7 @@ def test_depth_fails_closed(config, names):
 
 def test_no_decoder_on_malformed_text(tmp_path):
     cp = SimpleNamespace(
-        identity=SWIFT_ID,
+        identity="arbitrary",
         root=tmp_path / "model",
         config={"text_config": []},
         tensors={},

@@ -225,28 +225,41 @@ See [Contributing](CONTRIBUTING.md) for the test suite, packaging commands and i
 
 WeightLab is distributed under the [MIT License](LICENSE).
 
+## Work with multiple models
+
+Register local directories once at server startup. For example, use the following command with your own paths.
+
+```sh
+weightlab --model small=/models/gpt2 --model large=/models/llama --model routed=/models/mixtral --jobs-dir /private/jobs --inference-jobs
+```
+
+Call `model_list()`, then `model_select(name="large", reference="small")`. Check `checkpoint_summary` and `job_catalog` after switching. The selection applies to the entire stdio session. Only the active model and its optional reference and captures need their headers loaded. A switch requires all current jobs to finish or be cancelled. Each alias has separate job history and evidence storage. Clients can select registered names only.
+
+The first name starts active. An optional `--checkpoint PATH` becomes the initial name `default`. Use `--model-captures NAME=PATH` for per-model captures. Omitting the reference restores the operator's `--reference` if supplied. A single `--checkpoint` still works without a registry.
+
 ## Run experiments over MCP
 
-Add `--jobs-dir /private/weightlab-jobs` to the existing stdio server command. Use a trusted, private directory outside the model, reference and captures. Jobs are off by default. Add `--gpu-jobs` only on the reviewed Swift snapshot and with its trusted local CUDA dependencies installed. These switches are independent of `--evaluation`. Neither a worker command nor a filesystem path is a tool argument.
+Use private database and job paths outside all registered inputs. Jobs require `--jobs-dir`. Inference also requires `--inference-jobs` (alias `--gpu-jobs`). Behavioral analysis via `--evaluation` is independent.
 
-1. Call `job_catalog` for available kinds and defaults. CPU: `router`, `scan`, `functional`. GPU: `contextual`, `confirm`, `reliability`, `block_replay`. Confirm resource-intensive runs with the user first.
-2. Example `job_start` arguments: `{"kind":"router","options":{"layer":13,"expert":27,"count":32}}`. Keep the MCP connection open. Poll `job_status` with the returned `job_id`. A completed job includes a compact summary, output directory and relative artifact names. Use `job_list` to find the last 32 jobs in this server session. Full local reports and sensitive captures are not sent over MCP.
-3. To reuse a contextual run, call `job_start` with `{"kind":"functional","capture_job_id":"<completed contextual job ID>"}`. This uses its 32 final-token inputs. Pass only supported numeric settings in options; omit kind there.
-4. `job_cancel` takes the job ID. Only one job can run per server process. Normal shutdown cancels the active worker. Session history is in memory; output files persist. Ignore partial files from failed or cancelled attempts. Long studies can occupy the GPU for tens of minutes.
+* Use `router`, `scan` and `functional` for compatible MoE checkpoints. The first routed layer and token windows follow the actual weights. Routing fan-out comes from the text configuration. For an isolated router you can also pass `top_k`. Dense models can use matrix analysis and supported forward jobs.
+* For local causal LMs install PyTorch and Transformers with built-in support for your model. Supply config, tokenizer and standalone floating-point model.safetensors or indexed shards. The generic worker loads the full model on one device with local files only and remote code disabled. Leave memory for activations and logit tensors. The catalog checks metadata. The worker verifies actual loading, block calls and four distinct single-token answer labels. Quantized models remain available for compatible inspection tools.
+* The generic `contextual` pilot scales the selected decoder residual update and records final-token block inputs. `confirm` screens factors before held-out testing. `reliability` checks answer permutations, calibration, one-token predictions and residual interventions. These jobs also work via `weightlab-contextual`, `weightlab-confirm` and `weightlab-reliability` with a checkpoint and fresh output directory. The streamed Qwen4 MoE adapter uses router edits and supports reusing contextual router inputs in `functional` via `capture_job_id`. Generic block inputs cannot serve as router inputs.
+* Set the operator environment variable `WEIGHTLAB_OPTIONS` to JSON such as `{"device":"cpu","threads":4,"batch_size":2,"dtype":"float32"}`. Automatic device selection prefers CUDA then CPU. Study defaults select the middle layer, expert zero where applicable, and first, middle and last layers for observation. See the catalog for per-job overrides.
+* Keep the connection open. Poll `job_status` with the returned job ID, use `job_list` for recent jobs or `job_cancel` to stop one. Full reports and captures stay on disk. Discard incomplete artifacts from failed or cancelled runs.
 
 ### Replay a decoder block
 
-Call `job_catalog` first. The `block_replay` entry reports availability, the model's `decoder_blocks`, the inclusive zero-based `block_range` and its option schema. WeightLab checks the text configuration against the decoder tensors, excluding vision and auxiliary prediction heads. It refuses inconsistent or gapped layouts. Depth detection is independent of the forward adapter: this GPU job uses the reviewed Swift checkpoint, its tokenizer and the fixed pilot questions, not arbitrary model code.
-
-Example `job_start` arguments for Swift:
+Check the stack path, inclusive block range and options in `job_catalog`. Start with an identity control using these `job_start` arguments.
 
 ```json
-{"kind":"block_replay","options":{"block":13,"tensor":"mlp.gate.weight","bounds":[[27,28],[0,2048]],"operation":"scale","value":0.9}}
+{"kind":"block_replay","options":{"block":0,"operation":"residual","scope":"last","value":1,"count":4}}
 ```
 
-Select a resident BF16 parameter relative to the block. Use `scale`, `add` or `set` and optional half-open bounds per axis, up to 8,388,608 elements. Sharded lookup tables are excluded. Alternatively use `{"block":0,"operation":"residual","value":0,"scope":"last"}` to bypass the first block's update at the final real token. The default scope is all real tokens; residual value 1 is the identity control. Values must be finite and between -4 and 4. Set `count` to the first 1–32 prompts (default 32).
+Set value to zero to bypass the update. The default scope covers all real tokens. For a weight edit, supply a block-relative parameter name from inventory, for example `{"block":0,"tensor":"mlp.down_proj.weight","operation":"scale","bounds":[[0,1],[0,16]],"value":0.9}` on a matching Llama layer. Operations include scale, add and set. Use BF16, F16 or F32, at most 4,000,000 selected elements, half-open bounds, finite values between -4 and 4 and 1–256 prompts (default 32).
 
-The worker runs the shared prefix once, branches at the selected block, restores any parameter edit in memory, then runs every remaining block independently for both branches. Poll `job_status` for paired A–D results; `report.json` includes per-block changes and logits. Checkpoint files are never rewritten.
+The generic adapter compares two complete forwards. The streamed adapter shares the prefix. Both restore temporary edits, leave checkpoint files unchanged and report downstream block differences and paired A–D scores in report.json.
+
+The following Swift sections describe the historical experiment settings. To reproduce its layer selections on a compatible model include `{"layer":13,"expert":27,"capture_layers":[8,13,35],"bypass_layers":[13,26,35,38]}` in the study configuration.
 
 ## Swift reliability
 
@@ -264,7 +277,7 @@ The prespecified comparison is row 27 at 90% vs baseline on 448 disjoint items. 
 
 ## Contextual Swift pilot
 
-Run `weightlab-contextual CHECKPOINT run-context` in an offline CUDA environment with BF16 PyTorch, Tokenizers and Transformers with Qwen4 MoE support. This optional CLI checks the reviewed checkpoint metadata fingerprint. It streams decoder blocks and gathers PLE rows without loading the standalone adapter or pickle caches. Choose a new output outside the model.
+Run `weightlab-contextual CHECKPOINT run-context` in an offline CUDA environment with BF16 PyTorch, Tokenizers and Transformers with Qwen4 MoE support. The streamed adapter checks the Qwen4 MoE layout and PLE shards. It streams decoder blocks and gathers PLE rows without loading the standalone adapter or pickle caches. Choose a new output outside the model.
 
 The 32 fixed arithmetic prompts balance answer positions. Blocks 0–12 are shared. From block 13 onward, baseline, sham, row 27 scaled to 90% and two controls use identical batches. Controls match absolute edit magnitude before BF16 rounding, preferring similar valid-token selection counts then row norms without using grades. The report compares actual top-eight sets with FP64 replay and scores A–D next-token logits, not generated answers. Check sham agreement and exposure first. Use --count 32 for replay of the private final-token captures. This is a small synthetic pilot, not a benchmark.
 
@@ -286,11 +299,11 @@ capture_dir.mkdir(exist_ok=False)
 save_file(arrays, str(capture_dir / "inputs.safetensors"))
 ```
 
-The JSON report measures the FP64 routed branch only. It assumes contiguous gate/up halves, SiLU and softmax renormalized over the selected experts, with lower IDs winning ties. Shared experts, adapters, routing corrections and residuals are omitted. Relative shift is the Frobenius norm of the output change divided by baseline norm (null for zero baseline). Per-input L2 changes follow input order. Eight controls by default match absolute router weight change, preferring similar baseline selection counts then row norms; check actual exposure before comparing. These descriptive comparisons are not significance tests or language-model evaluations.
+The JSON report measures the FP64 routed branch only. It assumes SiLU and softmax routing, with top-k normalization following the model configuration and lower IDs winning ties. Shared experts, adapters, routing corrections and residuals are omitted. Relative shift is the Frobenius norm of the output change divided by baseline norm (null for zero baseline). Per-input L2 changes follow input order. Eight controls by default match absolute router weight change, preferring similar baseline selection counts then row norms; check actual exposure before comparing. These descriptive comparisons are not significance tests or language-model evaluations.
 
 ## Scan main-language experts
 
-`weightlab-scan CHECKPOINT run-scan --start 0 --count 256 --factor 0.9` reads every routed projection, one expert at a time (about 60 GiB of reads for Swift-Qwen4). Use a new directory outside the model. Requires the model.language_model layout with expert-first, contiguous gate then up halves and a separate down tensor. Verify packing before interpreting the halves. No MTP or shared experts are included.
+`weightlab-scan CHECKPOINT run-scan --start 0 --count 256 --factor 0.9` reads every routed projection, one expert at a time (about 60 GiB of reads for Swift-Qwen4). Use a new directory outside the model. Supports packed gate/up with separate down, individual gate/up/down and Mixtral w1/w3/w2 projections, including sparse layers interleaved with dense layers. Verify packing before interpreting the halves. No MTP or shared experts are included.
 
 Each router independently receives two consecutive windows of raw embedding rows (default IDs 0–255 and 256–511). The scan scales each logit separately in FP64, breaking ties by lower index. The ten candidates in report.json are ranked only by first-window top-k set changes, then layer and expert ID. The second window is a descriptive check, not independent task validation. Negative logits can move into the set. No contextual forward pass, adapters or routing corrections are applied.
 

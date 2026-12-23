@@ -59,7 +59,6 @@ def _record(lab, key, expected):
 
 
 def _verify_target(lab, plan):
-    # Full reads are opt-in: a large checkpoint may span hundreds of shards.
     if plan.checkpoint_sha256 is not None and (
         lab.models["base"].content_digest()["content_sha256"] != plan.checkpoint_sha256
     ):

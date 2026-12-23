@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .checkpoint import MAX_ELEMENTS
 from .streaming import iter_tiles
 
 _LAYER = re.compile(r"(?:^|\.)(?:layers|blocks|block|h)\.(\d+)(?:\.|$)")
@@ -66,7 +67,6 @@ class _Totals:
 
 def _read(cp, name, bounds, decode=None):
     if len(bounds) > 3:
-        # Unscaled floating arrays of arbitrary rank have no expert semantics.
         dtype = cp.tensors[name].dtype
         if dtype not in ("BF16", "F16", "F32", "F64", "F8_E8M0"):
             raise ValueError("unsupported decoded tensor above rank three")
@@ -255,13 +255,12 @@ def quantization_error(
             "supply block_size [rows, columns] or configure weight_block_size"
         )
     for value in grid:
-        _integer(value, 1, 4_000_000, "block_size dimension")
+        _integer(value, 1, MAX_ELEMENTS, "block_size dimension")
     h, w = grid
     n, m = a.shape[-2:]
     area = min(h, n) * min(w, m)
-    if area > 4_000_000:
-        raise ValueError("each block must fit within 4,000,000 elements")
-    # Group whole blocks into rectangular reads. Keep tiny blocks vectorized.
+    if area > MAX_ELEMENTS:
+        raise ValueError(f"each block must fit within {MAX_ELEMENTS:,} elements")
     budget = max(1, 262144 // area)
     across = min((m + w - 1) // w, budget)
     tile_width = across * w
@@ -342,8 +341,6 @@ def _axis_matches(a, b):
         return {"status": "singleton"}
     if size > 65536:
         return {"status": "axis exceeds 65536 coordinates"}
-    # Compare a deterministic subset of vectors against all coordinates. Reject
-    # near-ties (duplicates) and weak improvements over the original position.
     sample = np.linspace(0, size - 1, min(32, size), dtype=int)
     an = np.linalg.norm(a[sample], axis=1)
     bn = np.linalg.norm(b, axis=1)
@@ -379,8 +376,10 @@ def _axis_matches(a, b):
 def alignment_diagnostics(a, b):
     """Look for strong off-diagonal cosine matches on each axis separately."""
     a, b = np.asarray(a), np.asarray(b)
-    if a.shape != b.shape or a.ndim != 2 or a.size > 4_194_304:
-        raise ValueError("require matching matrices with at most 4,194,304 entries")
+    if a.shape != b.shape or a.ndim != 2 or a.size > MAX_ELEMENTS:
+        raise ValueError(
+            f"require matching matrices with at most {MAX_ELEMENTS:,} entries"
+        )
     a, b = _checked(a), _checked(b)
     rows, cols = _axis_matches(a, b), _axis_matches(a.T, b.T)
     return {

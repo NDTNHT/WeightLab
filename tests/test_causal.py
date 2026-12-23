@@ -183,7 +183,6 @@ def test_patch_trial_aligned_heads_and_subspace(axis):
             assert torch.equal(y[:, :, 0], x[:, :, 0])
             assert torch.count_nonzero(y) <= 2
             row = y[0, pos, 1]
-            # The orthogonal component belongs to the recipient.
             assert (row[0] - row[1]).item() == values[0] - values[1]
             return row.sum().item()
 

@@ -117,7 +117,6 @@ def test_edited_mixture(fixture):
     b = PREFIX.format(0)
     x = a[EMBED].astype(float)
     result = replay(**args)["layers"][0]
-    # Independent dense reference: all experts, then explicit edited router matmul.
     values = []
     for gu, down in zip(
         a[b + "experts.gate_up_proj"], a[b + "experts.down_proj"], strict=True
@@ -192,4 +191,77 @@ def test_bad_capture(fixture, tmp_path, bad):
     )
     with pytest.raises(ValueError):
         replay(**args, captures=cap)
+    assert not args["output"].exists()
+
+
+@pytest.mark.parametrize("fmt", ["mixtral", "split", "packed", "packed_weight"])
+def test_mixed_layers_and_large_projection_tiles(fixture, tmp_path, fmt, monkeypatch):
+    from weightlab import expert_scan
+
+    args, arrays = fixture
+    root = args["root"]
+    old = PREFIX.format(0)
+    kind = "block_sparse_moe" if fmt == "mixtral" else "mlp"
+    stem = f"model.layers.1.{kind}."
+    gu = arrays[old + "experts.gate_up_proj"]
+    down = arrays[old + "experts.down_proj"]
+    cfg = {"num_experts_per_tok": 2, "num_local_experts": 4, "num_hidden_layers": 3}
+    (root / "config.json").write_text(json.dumps(cfg))
+    data = {
+        "model.embed_tokens.weight": arrays[EMBED],
+        stem + "gate.weight": arrays[old + "gate.weight"],
+        "model.layers.0.mlp.up_proj.weight": down[0],
+        "model.layers.2.mlp.up_proj.weight": down[1],
+    }
+    if fmt.startswith("packed"):
+        ext = ".weight" if fmt == "packed_weight" else ""
+        data[stem + "experts.gate_up_proj" + ext] = gu
+        data[stem + "experts.down_proj" + ext] = down
+    else:
+        names = (
+            ("w1", "w3", "w2")
+            if fmt == "mixtral"
+            else ("gate_proj", "up_proj", "down_proj")
+        )
+        for j in range(len(gu)):
+            for name, matrix in zip(names, (*np.split(gu[j], 2), down[j]), strict=True):
+                data[stem + f"experts.{j}.{name}.weight"] = matrix
+    save_file(data, root / "weights.safetensors")
+    cp = Checkpoint(root)
+    assert expert_scan.router_layers(cp) == [1]
+    out = expert_scan.scan(root, tmp_path / "scan")
+    assert out["layers"] == 1 and out["count_per_window"] == 3
+    result = replay(root, args["output"])
+    assert result["layers"][0]["layer"] == 1
+    assert result["start"] == 6 and result["count"] == 3
+    x = arrays[EMBED].astype(float)
+    _, weights = route(x @ data[stem + "gate.weight"].T, 2)
+    ref = mixtures(cp, stem, x, weights[None, ...])
+    monkeypatch.setattr(expert_scan, "MAX_ELEMENTS", 9)
+    np.testing.assert_allclose(
+        mixtures(cp, stem, x, weights[None, ...]), ref, atol=1e-12
+    )
+
+
+def test_skip_renormalization():
+    _, w = route(np.array([[0.0, 1.0, 2.0]]), 2, normalize=False)
+    np.testing.assert_allclose(w, np.array([[0, np.e, np.e**2]]) / (1 + np.e + np.e**2))
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"scoring_func": "sigmoid"},
+        {"hidden_act": "gelu"},
+        {"num_local_experts": 3},
+        {"n_group": 4},
+        {"norm_topk_prob": 1},
+    ],
+)
+def test_incompatible_layout(fixture, override):
+    args, _ = fixture
+    path = args["root"] / "config.json"
+    path.write_text(json.dumps(json.loads(path.read_text()) | override))
+    with pytest.raises(ValueError):
+        replay(**args)
     assert not args["output"].exists()

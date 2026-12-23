@@ -1,4 +1,4 @@
-"""Paired prefix sharing and downstream replay for one Swift decoder intervention."""
+"""Paired prefix sharing and downstream replay for one decoder intervention."""
 
 import json
 import time
@@ -7,9 +7,11 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .checkpoint import Checkpoint, decoder_depth
+from .adapters import adapter
+from .checkpoint import MAX_ELEMENTS, Checkpoint
+from .swift_settings import Study, resolve
 
-SWIFT_ID = "c22f21a0ad67c6e1b71e910908eb8a630922c588c696f2c4bf6843d172f13b91"
+PILOT_SIZE = Study().pilot_count
 
 
 def replay_catalog(cp, enabled, description):
@@ -26,16 +28,16 @@ def replay_catalog(cp, enabled, description):
         },
     }
     try:
-        depth = decoder_depth(getattr(cp, "config", {}), getattr(cp, "tensors", {}))
-    except (TypeError, ValueError) as exc:
+        backend, stack, depth = adapter(cp)
+    except (TypeError, ValueError, AttributeError) as exc:
         entry["reason"] = str(exc)
         return entry
     schema["properties"]["block"]["maximum"] = depth - 1
-    entry.update(decoder_blocks=depth, block_range=[0, depth - 1])
+    entry.update(
+        backend=backend, stack=stack, decoder_blocks=depth, block_range=[0, depth - 1]
+    )
     if not enabled:
         entry["reason"] = "Requires --gpu-jobs"
-    elif cp.identity != SWIFT_ID:
-        entry["reason"] = "This CUDA adapter requires the reviewed Swift checkpoint"
     else:
         entry.update(
             enabled=True,
@@ -61,7 +63,7 @@ class ReplayPlan(BaseModel):
     )
     bounds: list[list[int]] | None = Field(default=None, min_length=1, max_length=3)
     scope: Literal["all", "last"] = "all"
-    count: int = Field(default=32, ge=1, le=32)
+    count: int = Field(default=PILOT_SIZE, ge=1, le=256)
 
     @model_validator(mode="after")
     def validate_request(self):
@@ -86,20 +88,24 @@ class ReplayPlan(BaseModel):
             if hi > dim:
                 raise ValueError("Selection exceeds tensor bounds")
             size *= hi - lo
-        if size > 8_388_608:
-            raise ValueError("Select at most 8,388,608 values with bounds")
+        if size > MAX_ELEMENTS:
+            raise ValueError(f"Select at most {MAX_ELEMENTS:,} values with bounds")
         return tuple(slice(lo, hi) for lo, hi in ranges)
 
     def preflight(self, cp):
-        if cp.identity != SWIFT_ID:
-            raise ValueError("Block replay requires the reviewed Swift checkpoint")
-        depth = decoder_depth(cp.config, cp.tensors)
+        _, stack, depth = adapter(cp)
         check_block(self.block, depth)
         if self.tensor:
-            name = f"model.language_model.layers.{self.block}.{self.tensor}"
+            name = f"{stack}.{self.block}.{self.tensor}"
             data = cp.tensors.get(name)
-            if data is None or data.dtype != "BF16" or "ngram_embedding.shard_" in name:
-                raise ValueError("Select a resident BF16 parameter from this block")
+            if (
+                data is None
+                or data.dtype not in {"BF16", "F32", "F16"}
+                or "ngram_embedding.shard_" in name
+            ):
+                raise ValueError(
+                    "Select a resident floating-point parameter from this block"
+                )
             self.selection(data.shape)
         return depth
 
@@ -115,7 +121,6 @@ def temporary_edit(layer, plan):
     with torch.no_grad():
         part = param[plan.selection(param.shape)]
         saved = part.clone()
-        # Explicit copy: float() alone may alias a floating-point backup.
         work = saved.to(dtype=torch.float32, copy=True)
         if plan.operation == "scale":
             work.mul_(plan.value)
@@ -198,39 +203,39 @@ def replay(plan, initial, load, step, ends, *, depth, progress=None):
 
 
 def evaluate(root, output, **settings):
-    """Run the Swift adapter on the same questions and answer head as the pilot."""
+    """Run the selected adapter on the same questions and answer head as the pilot."""
     plan = ReplayPlan.model_validate(settings)
     cp = Checkpoint(root)
     depth = plan.preflight(cp)
     if output.exists() or output.resolve().is_relative_to(cp.root):
         raise ValueError("Choose a fresh output outside the checkpoint")
+    backend, _, _ = adapter(cp)
+    options = resolve(depth, backend)
+    if backend == "transformers":
+        from .model_runtime import evaluate_block
+
+        return evaluate_block(cp, output, plan, options)
     import torch
 
     from .contextual import grade
-    from .swift_prefill import DEV, LANG, Shards, config, corpus, forward, m
+    from .swift_prefill import corpus, m, setup
 
     start = time.monotonic()
-    torch.set_num_threads(4)
     with torch.inference_mode():
-        shards = Shards(cp)
-        c = config(root)
+        shards, c, tok = setup(cp, options)
         if c.num_hidden_layers != depth:
             raise ValueError("Loaded model depth disagrees with checkpoint")
-        rows, seqs, labels = corpus(root)
-        seqs = seqs[: plan.count]
-        if len(seqs) != plan.count or not all(0 < len(seq) <= 96 for seq in seqs):
-            raise ValueError("Unexpected prompt dimensions")
-        ids = torch.tensor([seq + [248044] * (96 - len(seq)) for seq in seqs])
-        ends = torch.tensor([len(seq) - 1 for seq in seqs])
+        rows, seqs, labels = corpus(tok, shards.options, plan.count)
+        ids, ends = shards.inputs(seqs, tok)
         at = torch.arange(plan.count), ends
-        rope = m.Qwen4MoeTextRotaryEmbedding(c).to(DEV)
+        rope = m.Qwen4MoeTextRotaryEmbedding(c).to(shards.device)
         head = shards.head(c, labels)
-        initial = shards.get(LANG + "embed_tokens.weight")[ids].repeat(1, 1, 4)
+        initial = shards.initial(ids)
         before, after, trace, mutation = replay(
             plan,
             initial,
             lambda i: shards.layer(c, i),
-            lambda layer, x: forward(layer, rope, x, ids, False)[0],
+            lambda layer, x: shards.forward(layer, rope, x, ids, False)[0],
             ends,
             depth=depth,
             progress=lambda i: print(
@@ -239,7 +244,7 @@ def evaluate(root, output, **settings):
             ),
         )
         keys = [row["key"] for row in rows[: plan.count]]
-        logits = [head(x[at].to(DEV)).float().cpu() for x in (before, after)]
+        logits = [head(x[at].to(shards.device)).float().cpu() for x in (before, after)]
         if not all(z.isfinite().all() for z in logits):
             raise ValueError("Nonfinite scores")
         sham = plan.value == 1 if mutation is None else not mutation["changed"]
@@ -264,7 +269,8 @@ def evaluate(root, output, **settings):
             "losses": int(((left == expected) & (right != expected)).sum()),
             "max_logit_delta": float((logits[1] - logits[0]).abs().max()),
             "seconds": time.monotonic() - start,
-            "peak_mib": torch.cuda.max_memory_allocated() / 2**20,
+            "backend": backend,
+            **shards.metrics(),
         }
     if Checkpoint(root).identity != cp.identity:
         raise ValueError("Checkpoint changed")

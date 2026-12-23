@@ -106,7 +106,6 @@ class Question(BaseModel, extra="forbid"):
 
 
 def _label_vs_last(rows):
-    # Only count trials where these two hypotheses predict different choices.
     conflicts = Counter()
     chose_label = Counter()
     chose_last = Counter()
@@ -129,7 +128,6 @@ def _label_vs_last(rows):
 
 
 def _preferences(rows):
-    # Exclude ambiguous decisions rather than breaking ties by display order.
     unique = [r for r in rows if r["position"] is not None]
     opportunities = Counter(label for r in unique for label in r["labels"])
     selected = Counter(r["label"] for r in unique)
@@ -166,7 +164,6 @@ def _contrasts(pairs):
         )
 
     moved_last = [(a, b) for a, b in comparable if a["labels"][-1] != b["labels"][-1]]
-    # Orient comparisons by the correct option's location, independent of input order.
     last_effect = [
         last["margin"] - other["margin"]
         for a, b in pairs

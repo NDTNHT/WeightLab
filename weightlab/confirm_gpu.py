@@ -1,75 +1,75 @@
-"""CUDA-only, same fixed model and trusted local runtime as the contextual pilot."""
+"""Paired confirmation with the same Swift runtime as the contextual pilot."""
 
 import json
 import time
 
 import torch
-from tokenizers import Tokenizer
 
 from .checkpoint import Checkpoint
 from .confirm import DOMAINS, bank, paired, rotate
 from .contextual import grade
-from .swift_prefill import DEV, LANG, Shards, config, forward, m
+from .swift_prefill import m, setup
+from .swift_settings import single_tokens
 
 
-def encode(tok, rows):
-    start = "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n"
-    end = "\nAnswer with just the letter.<|im_end|>\n<|im_start|>assistant\n<think></think>"
+def encode(shards, tok, rows):
+    opts = shards.options
     seqs = []
     for row in rows:
-        opts = " ".join(
+        opts_text = " ".join(
             f"{ch}. {v}" for ch, v in zip("ABCD", row["options"], strict=True)
         )
         seqs.append(
-            tok.encode(
-                start + row["stem"] + "\n" + opts + end, add_special_tokens=False
-            ).ids
+            opts.wrap(row["stem"] + "\n" + opts_text + "\nAnswer with just the letter.")
         )
-    length = max(96, max(map(len, seqs)))
-    if length > 112 or len(rows) > 512 or len(rows) % 16:
-        raise ValueError("Unexpected input shape")
-    return torch.tensor([v + [248044] * (length - len(v)) for v in seqs]), torch.tensor(
-        [len(v) - 1 for v in seqs]
-    )
+    return shards.inputs(opts.encode(tok, seqs), tok)
 
 
-def dispatch(x, w):
-    # Preserve runtime GEMM batch shape, BF16 rounding, FP32 softmax and CUDA tie handling.
+def dispatch(x, w, shards):
+    k = shards.c.num_experts_per_tok
     return torch.cat(
         [
-            torch.nn.functional.linear(b.flatten(0, 1).to(DEV, dtype=w.dtype), w)
+            torch.nn.functional.linear(
+                b.flatten(0, 1).to(shards.device, dtype=w.dtype), w
+            )
             .softmax(-1, dtype=torch.float)
-            .topk(8)
+            .topk(k)
             .indices.cpu()
-            for b in x.split(16)
+            for b in x.split(shards.options.batch_size)
         ]
-    ).view(*x.shape[:2], 8)
+    ).view(*x.shape[:2], k)
 
 
 def changes(p, q, valid):
     return int(((p.sort(-1).values != q.sort(-1).values).any(-1) & valid).sum())
 
 
-def controls(x, w, p, valid):
-    hits = torch.bincount(p[valid].flatten(), minlength=256).tolist()
+def controls(x, w, p, valid, shards):
+    target = shards.options.expert
+    n = w.size(0)
+    if n < 3:
+        raise ValueError("Need at least two controls")
+    hits = torch.bincount(p[valid].flatten(), minlength=n).tolist()
 
     def count(j):
         v = w.clone()
-        v[j].copy_(w[j].float() * 0.9)
-        return changes(p, dispatch(x, v), valid)
+        v[j].copy_(w[j].float() * shards.options.factor)
+        return changes(p, dispatch(x, v, shards), valid)
 
-    counts = [count(j) for j in range(256)]
+    counts = [count(j) for j in range(n)]
     order = sorted(
-        (j for j in range(256) if j != 27),
-        key=lambda j: (abs(counts[j] - counts[27]), abs(hits[j] - hits[27]), j),
+        (j for j in range(n) if j != target),
+        key=lambda j: (abs(counts[j] - counts[target]), abs(hits[j] - hits[target]), j),
     )
     return order[:2], counts
 
 
 def trial(shards, c, rope, head, tok, rows, plans, screen):
-    ids, ends = encode(tok, rows)
+    opts = shards.options
+    observed = opts.observed(c)
+    ids, ends = encode(shards, tok, rows)
     valid = torch.arange(ids.size(1))[None, :] <= ends[:, None]
-    states = {"baseline": shards.get(LANG + "embed_tokens.weight")[ids].repeat(1, 1, 4)}
+    states = {"baseline": shards.initial(ids)}
     edits = {}
     parity = {}
     counts = []
@@ -77,21 +77,21 @@ def trial(shards, c, rope, head, tok, rows, plans, screen):
     for i in range(c.num_hidden_layers):
         layer = shards.layer(c, i)
         old = states["baseline"]
-        baseline, x, picks = forward(layer, rope, old, ids, i in (8, 13, 35))
+        baseline, x, picks = shards.forward(layer, rope, old, ids, i in observed)
         if x is not None:
             w = layer.mlp.gate.weight
-            parity[i] = changes(picks, dispatch(x, w), valid)
+            parity[i] = changes(picks, dispatch(x, w, shards), valid)
             if parity[i]:
                 raise ValueError("Replay mismatch")
-        if i == 13:
+        if i == opts.layer:
             if screen:
-                selected, counts = controls(x, w, picks, valid)
+                selected, counts = controls(x, w, picks, valid, shards)
             for name, (j, factor) in plans.items():
                 original = w[j].clone()
                 try:
                     w[j].copy_(original.float() * factor)
-                    y, _, q = forward(layer, rope, old, ids, True)
-                    if changes(q, dispatch(x, w), valid):
+                    y, _, q = shards.forward(layer, rope, old, ids, True)
+                    if changes(q, dispatch(x, w, shards), valid):
                         raise ValueError("Edit replay mismatch")
                 finally:
                     w[j].copy_(original)
@@ -103,16 +103,19 @@ def trial(shards, c, rope, head, tok, rows, plans, screen):
                     "before": int((picks[valid] == j).sum()),
                     "after": int((q[valid] == j).sum()),
                 }
-        elif i > 13:
+        elif i > opts.layer:
             for name in plans:
-                states[name] = forward(layer, rope, states[name], ids, False)[0]
+                states[name] = shards.forward(layer, rope, states[name], ids, False)[0]
         states["baseline"] = baseline
         del layer, old
         if i % 5 == 4:
             print("screen" if screen else "confirmation", i + 1, flush=True)
     keys = [r["key"] for r in rows]
     scores = {
-        name: grade(head(h[torch.arange(len(rows)), ends].to(DEV)).cpu().tolist(), keys)
+        name: grade(
+            head(h[torch.arange(len(rows)), ends].to(shards.device)).cpu().tolist(),
+            keys,
+        )
         for name, h in states.items()
     }
     if "sham" in scores and scores["sham"] != scores["baseline"]:
@@ -134,40 +137,46 @@ def save(path, data):
 
 
 @torch.inference_mode()
-def evaluate(root, output):
+def evaluate(root, output, *, options=None):
     started = time.monotonic()
     cp = Checkpoint(root)
-    if (
-        cp.identity
-        != "c22f21a0ad67c6e1b71e910908eb8a630922c588c696f2c4bf6843d172f13b91"
-    ):
-        raise ValueError("Wrong snapshot")
-    torch.set_num_threads(4)
-    tok = Tokenizer.from_file(str(root / "tokenizer-compat/tokenizer.json"))
-    labels = [tok.encode(v, add_special_tokens=False).ids for v in "ABCD"]
-    if any(len(v) != 1 for v in labels) or len({v[0] for v in labels}) != 4:
-        raise ValueError("Unsupported label tokenizer")
-    shards = Shards(cp)
-    c = config(root)
-    rope = m.Qwen4MoeTextRotaryEmbedding(c).to(DEV)
-    head = shards.head(c, [v[0] for v in labels])
-    dev, test = bank()
-    rows = test + [rotate(v) for v in test[:64]]
-    encode(tok, rows)
+    shards, c, tok = setup(cp, options)
+    opts = shards.options
+    labels = single_tokens(tok)
+    rope = m.Qwen4MoeTextRotaryEmbedding(c).to(shards.device)
+    head = shards.head(c, labels)
+    dev, test = bank(
+        development_per_domain=opts.development_per_domain,
+        confirmation_per_domain=opts.confirmation_per_domain,
+    )
+    if opts.rotations > len(test):
+        raise ValueError("Rotation count exceeds holdout")
+    n = len(test)
+    rows = test + [rotate(v) for v in test[: opts.rotations]]
+    encode(shards, tok, rows)
     output.mkdir(parents=True, exist_ok=False)
-    doses = {f"dose{v}": (27, v / 100) for v in (80, 90, 110, 120)}
-    screen = trial(shards, c, rope, head, tok, dev, {**doses, "sham": (27, 1.0)}, True)
+    doses = {f"dose{v}": (opts.expert, v / 100) for v in opts.doses}
+    screen = trial(
+        shards, c, rope, head, tok, dev, {**doses, "sham": (opts.expert, 1.0)}, True
+    )
     save(output / "development.json", screen)
     best = max(doses, key=lambda k: screen["scores"][k]["correct"])
     plans = {
-        "target": (27, 0.9),
-        **{f"control{j}": (j, 0.9) for j in screen["controls"]},
+        "target": (opts.expert, opts.factor),
+        **{f"control{j}": (j, opts.factor) for j in screen["controls"]},
     }
-    if best != "dose90":
+    if doses[best] != plans["target"]:
         plans[best] = doses[best]
     save(
         output / "locked.json",
-        {"primary": "target", "best": best, "plans": plans, "n": 448, "rotation": 64},
+        {
+            "primary": "target",
+            "best": best,
+            "plans": plans,
+            "n": n,
+            "rotation": opts.rotations,
+            "study": opts.model_dump(),
+        },
     )
     result = trial(shards, c, rope, head, tok, rows, plans, False)
     if Checkpoint(root).identity != cp.identity:
@@ -176,7 +185,7 @@ def evaluate(root, output):
     summary = {
         "checkpoint": cp.identity,
         "seconds": time.monotonic() - started,
-        "peak_mib": torch.cuda.max_memory_allocated() / 2**20,
+        **shards.metrics(),
         "screen": {k: v["correct"] for k, v in screen["scores"].items()},
         "best": best,
         "parity": [screen["mismatches"], result["mismatches"]],
@@ -186,10 +195,10 @@ def evaluate(root, output):
     }
     keys = [row["key"] for row in test]
     for name, score in result["scores"].items():
-        answers = score["answers"][:448]
-        rotated = score["answers"][448:]
+        answers = score["answers"][:n]
+        rotated = score["answers"][n:]
         summary["results"][name] = {
-            **paired(result["scores"]["baseline"]["answers"][:448], answers, keys),
+            **paired(result["scores"]["baseline"]["answers"][:n], answers, keys),
             "correct": sum(x == y for x, y in zip(answers, keys, strict=True)),
             "domains": {
                 domain: sum(

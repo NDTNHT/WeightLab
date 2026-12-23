@@ -74,3 +74,35 @@ def test_invalid(args, bad):
     with pytest.raises(ValueError):
         replay(**(args | bad))
     assert not args["output"].exists()
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"num_experts_per_tok": 2},
+        {"text_config": {"num_experts_per_tok": 2}, "top_k": 1},
+        {"router_top_k": 2},
+    ],
+)
+def test_top_k_from_checkpoint(args, config):
+    (args["root"] / "config.json").write_text(json.dumps(config))
+    del args["top_k"]
+    assert replay(**args)["spec"]["top_k"] == 2
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {},
+        {"top_k": 1},
+        {"num_experts_per_tok": True},
+        {"num_experts_per_tok": 3},
+        {"num_experts_per_tok": 2, "moe_top_k": 1},
+    ],
+)
+def test_explicit_top_k_required(args, config):
+    (args["root"] / "config.json").write_text(json.dumps(config))
+    with pytest.raises(ValueError):
+        replay(**(args | {"top_k": None}))
+    assert not args["output"].exists()
+    assert replay(**args)["spec"]["top_k"] == 1

@@ -23,6 +23,30 @@ def test_bank():
             )
 
 
+def test_chemical_facts_are_disjoint_even_in_reverse():
+    def atomic_numbers(items):
+        numbers = set()
+        for item in items:
+            if item["domain"] != "facts":
+                continue
+            answer = item["options"][item["key"]]
+            if isinstance(answer, str):
+                n = ELEMENTS.index(answer) + 1
+                assert item["stem"] == f"Which element symbol has atomic number {n}?"
+            else:
+                n = answer
+                assert 1 <= n <= len(ELEMENTS)
+                assert (
+                    item["stem"] == f"What is the atomic number of {ELEMENTS[n - 1]}?"
+                )
+            numbers.add(n)
+        return numbers
+
+    dev, holdout = map(atomic_numbers, bank())
+    assert dev.isdisjoint(holdout)
+    assert dev | holdout == set(range(1, len(ELEMENTS) + 1))
+
+
 def test_pair():
     assert paired([0] * 5, [1] * 5, [1] * 4 + [0]) == {
         "repairs": 4,

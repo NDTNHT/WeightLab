@@ -8,6 +8,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from .limits import MAX_EXPERTS, MAX_PROBE_ROWS, MAX_REPLAY_LAYERS
+
 
 class _Options(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
@@ -16,43 +18,79 @@ class _Options(BaseModel):
 class _Scan(_Options):
     kind: Literal["scan"]
     start: int = Field(default=0, ge=0, le=1_000_000)
-    count: int = Field(default=256, ge=1, le=256)
+    count: int | None = Field(default=None, ge=1, le=MAX_PROBE_ROWS)
     factor: float = Field(default=0.9, ge=0, lt=1)
 
 
 class _Router(_Scan):
     kind: Literal["router"]
-    count: int = Field(default=128, ge=1, le=256)
-    layer: int = Field(default=0, ge=0, lt=128)
-    expert: int = Field(default=0, ge=0, lt=512)
+    count: int | None = Field(default=None, ge=1, le=MAX_PROBE_ROWS)
+    layer: int | None = Field(default=None, ge=0, lt=2**31)
+    expert: int = Field(default=0, ge=0, lt=MAX_EXPERTS)
     seed: int = Field(default=42, ge=0, lt=2**32)
-    controls: int = Field(default=8, ge=2, le=32)
-    top_k: int = Field(default=8, ge=1, le=32)
+    controls: int | None = Field(default=None, ge=1, le=32)
+    top_k: int | None = Field(default=None, ge=1, lt=MAX_EXPERTS)
 
 
 class _Functional(_Scan):
     kind: Literal["functional"]
-    expert: int = Field(default=27, ge=0, lt=512)
+    start: int | None = Field(default=None, ge=0, le=1_000_000)
+    count: int | None = Field(default=None, ge=1, le=MAX_PROBE_ROWS)
+    expert: int = Field(default=0, ge=0, lt=MAX_EXPERTS)
     factor: float = Field(default=0.9, ge=0, le=1)
-    controls: int = Field(default=8, ge=2, le=16)
-    layers: list[int] = Field(default=[8, 13, 35], min_length=1, max_length=8)
+    controls: int | None = Field(default=None, ge=1, le=16)
+    layers: list[int] | None = Field(
+        default=None, min_length=1, max_length=MAX_REPLAY_LAYERS
+    )
 
     @field_validator("layers")
     @classmethod
     def check_layers(cls, layers):
-        if len(set(layers)) != len(layers) or not all(0 <= i < 128 for i in layers):
-            raise ValueError("Expected distinct layer indices in 0..127")
+        if layers is None:
+            return None
+        if len(set(layers)) != len(layers) or not all(0 <= i < 2**31 for i in layers):
+            raise ValueError("Expected distinct layer indices within the decoder")
         return layers
 
 
 class _GPU(_Options):
+    layer: int | None = Field(default=None, ge=0)
+    expert: int | None = Field(default=None, ge=0, lt=MAX_EXPERTS)
+    factor: float | None = Field(default=None, ge=0, lt=1)
+    pilot_count: int | None = Field(default=None, ge=1, le=MAX_PROBE_ROWS)
+    capture_layers: list[int] | None = Field(default=None, max_length=MAX_REPLAY_LAYERS)
+    bypass_layers: list[int] | None = Field(default=None, max_length=MAX_REPLAY_LAYERS)
+    development_per_domain: int | None = Field(default=None, ge=4, le=16, multiple_of=4)
+    confirmation_per_domain: int | None = Field(
+        default=None, ge=4, le=112, multiple_of=4
+    )
+    rotations: int | None = Field(default=None, ge=0, le=448)
+    reliability_per_family: int | None = Field(default=None, ge=4, le=16, multiple_of=4)
+    doses: list[int] | None = Field(default=None, min_length=1, max_length=8)
     kind: Literal["contextual", "confirm", "reliability"]
+
+
+def study_fields(kind, backend=None):
+    fields = {"layer", "factor"} | {
+        "contextual": {"pilot_count", "capture_layers"},
+        "confirm": {
+            "rotations",
+            "development_per_domain",
+            "confirmation_per_domain",
+            "doses",
+        },
+        "reliability": {"bypass_layers", "reliability_per_family"},
+    }[kind]
+    if backend != "transformers":
+        fields.add("expert")
+    return fields
 
 
 def parse_options(options: dict, allow_gpu: bool) -> dict:
     """Normalize only the requested runner's fields; paths are never options."""
-    if not isinstance(options, dict) or not isinstance(options.get("kind"), str):
-        raise ValueError("Expected job options with a kind")  # noqa: TRY004
+    valid = isinstance(options, dict) and isinstance(options.get("kind"), str)
+    if not valid:
+        raise ValueError("Expected job options with a kind")
     kind = options["kind"]
     if kind == "block_replay":
         if allow_gpu is not True:
@@ -66,7 +104,9 @@ def parse_options(options: dict, allow_gpu: bool) -> dict:
     if kind in ("contextual", "confirm", "reliability"):
         if allow_gpu is not True:
             raise ValueError("GPU jobs are disabled")
-        return _GPU.model_validate(options).model_dump()
+        if options.keys() - study_fields(kind) - {"kind"}:
+            raise ValueError("Unsupported option for this study")
+        return _GPU.model_validate(options).model_dump(exclude_none=True)
     model = {"router": _Router, "scan": _Scan, "functional": _Functional}.get(kind)
     if model is None:
         raise ValueError("Unknown job kind")
@@ -77,18 +117,12 @@ def _fields(record, *names):
     return {name: record[name] for name in names}
 
 
-def _gpu(kind, root, output):
-    # GPU entry points write reports rather than returning them. Keep their
-    # optional imports and all per-item records inside the worker.
-    if kind == "contextual":
-        from .swift_prefill import evaluate
-    elif kind == "confirm":
-        from .confirm_gpu import evaluate
-    elif kind == "reliability":
-        from .reliability_gpu import evaluate
-    else:
-        raise ValueError("Unknown GPU job")
-    evaluate(root, output)
+def _gpu(kind, root, output, **settings):
+    from .adapters import evaluate_study
+
+    result = evaluate_study(root, output, kind, **settings)
+    if result is not None:
+        return result
     filename = "report.json" if kind == "contextual" else "summary.json"
     report = json.loads((output / filename).read_text(encoding="utf-8"))
     if kind == "contextual":
@@ -143,22 +177,30 @@ def _gpu(kind, root, output):
 
 def _run(root, output, captures, kind, **settings):
     if kind == "router":
-        from .expert_scan import EMBED, PREFIX
+        from .checkpoint import Checkpoint
+        from .expert_scan import router_layers, router_names
         from .runner import replay
 
+        cp = Checkpoint(root)
+        embedding, prefix = router_names(cp)
         layer = settings.pop("layer")
+        if layer is None:
+            layer = router_layers(cp)[0]
         start = settings.pop("start")
         count = settings.pop("count")
+        if count is None:
+            count = min(128, cp.tensors[embedding].shape[0] - start)
         report = replay(
             root,
             output,
-            router=PREFIX.format(layer) + "gate.weight",
-            embedding=EMBED,
+            router=prefix.format(layer) + "gate.weight",
+            embedding=embedding,
             tokens=list(range(start, start + count)),
             **settings,
         )
         return {
             "layer": layer,
+            "top_k": report["spec"]["top_k"],
             "count": count,
             "target": _fields(
                 report["target"],
@@ -189,7 +231,7 @@ def _run(root, output, captures, kind, **settings):
 
         report = replay(root, output, captures=captures, **settings)
         return {
-            **_fields(report, "input_kind", "count", "top_k"),
+            **_fields(report, "input_kind", "start", "count", "top_k"),
             "layers": [
                 {
                     **_fields(
@@ -213,7 +255,7 @@ def _run(root, output, captures, kind, **settings):
         from .block_replay import evaluate
 
         return evaluate(root, output, **settings)
-    return _gpu(kind, root, output)
+    return _gpu(kind, root, output, **settings)
 
 
 def main(argv=None):
@@ -222,8 +264,6 @@ def main(argv=None):
     args = sys.argv[1:] if argv is None else argv
     if len(args) not in (4, 5):
         raise ValueError("Expected ROOT OUTPUT CHECKPOINT_ID OPTIONS_JSON [CAPTURES]")
-    # The trusted launcher has already authorized GPU jobs. Revalidate all
-    # settings independently before importing or running any experiment.
     options = parse_options(json.loads(args[3]), allow_gpu=True)
     kind = options["kind"]
     captures = None

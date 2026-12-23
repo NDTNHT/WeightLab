@@ -132,8 +132,6 @@ def _matched_conditions(groups):
         }
         if both:
             for edit in ("weakened", "strengthened", "control"):
-                # Positive always means that the intact expert helped relative
-                # to the specified counterfactual, including stronger output.
                 x, y = (
                     np.array([g[k].baseline - getattr(g[k], edit) for k in both])
                     for g in (a, b)

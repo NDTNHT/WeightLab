@@ -89,3 +89,15 @@ def test_invalid(model, bad):
     with pytest.raises(ValueError):
         scan(root, out, count=2 if bad == "window" else 1)
     assert not out.exists()
+
+
+def test_flat_text_stack(model):
+    root, out, data = model
+    save_file(
+        {
+            name.replace("model.language_model.", "model."): arr
+            for name, arr in data.items()
+        },
+        str(root / "model.safetensors"),
+    )
+    assert scan(root, out, count=1)["positions"] == 3

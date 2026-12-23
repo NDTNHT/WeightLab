@@ -8,8 +8,10 @@ from pathlib import Path
 import numpy as np
 from safetensors.numpy import save_file
 
-from .checkpoint import Checkpoint
+from .checkpoint import MAX_ELEMENTS, Checkpoint
 from .experiments import Lab
+from .expert_scan import routing_top_k
+from .limits import MAX_EXPERTS, MAX_PROBE_ROWS, MAX_ROUTER_WIDTH
 from .manifests import Grade, Manifest, create, export, record
 
 
@@ -22,9 +24,9 @@ def replay(
     tokens,
     expert=0,
     factor=0.9,
-    top_k=8,
+    top_k=None,
     seed=42,
-    controls=8,
+    controls=None,
 ):
     cp = Checkpoint(root)
     output = output.resolve()
@@ -41,22 +43,27 @@ def replay(
     ):
         raise ValueError("Expected aligned floating point matrices")
     count, width = gate.shape
+    top_k = routing_top_k(cp, top_k)
+    if controls is None:
+        controls = min(8, count - 1)
     if not (
-        1 <= len(tokens) <= 256
+        1 <= len(tokens) <= MAX_PROBE_ROWS
         and len(set(tokens)) == len(tokens)
         and all(type(i) is int and 0 <= i < table.shape[0] for i in tokens)
     ):
         raise ValueError("Provide 1-256 distinct valid token IDs")
     if not (
-        0 <= expert < count
+        type(expert) is int
+        and 0 <= expert < count
         and 1 <= top_k < count
-        and 2 <= controls <= min(32, count - 1)
+        and type(controls) is int
+        and 1 <= controls <= min(32, count - 1)
         and 0 <= factor < 1
         and 0 <= seed < 2**32
-        and count <= 1024
-        and width <= 8192
-        and count * width <= 4000000
-        and width * len(tokens) <= 2000000
+        and count <= MAX_EXPERTS
+        and width <= MAX_ROUTER_WIDTH
+        and count * width <= MAX_ELEMENTS
+        and width * len(tokens) <= MAX_ELEMENTS
     ):
         raise ValueError("Invalid router settings or work limit")
     w = cp.region(router).astype(np.float32)
@@ -109,7 +116,6 @@ def replay(
         original = rank(baseline)
 
         def trial(row):
-            # Scale a single row using the same absolute weight L2 change.
             delta = (-size / norms[row] * w[row].astype(float)).astype(np.float32)
             change = np.linalg.norm(delta.astype(float))
             if not np.isclose(change, size, rtol=1e-5, atol=0):
@@ -175,7 +181,12 @@ def main():
     parser.add_argument("--router", required=True)
     parser.add_argument("--embedding", required=True)
     parser.add_argument("--tokens", type=int, nargs="+", required=True)
-    for name, default in [("expert", 0), ("top-k", 8), ("seed", 42), ("controls", 8)]:
+    for name, default in [
+        ("expert", 0),
+        ("top-k", None),
+        ("seed", 42),
+        ("controls", None),
+    ]:
         parser.add_argument("--" + name, type=int, default=default)
     parser.add_argument("--factor", type=float, default=0.9)
     result = replay(**vars(parser.parse_args()))

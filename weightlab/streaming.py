@@ -39,8 +39,6 @@ def iter_tiles(checkpoint, name, *, raw=False, chunk_elements=_CHUNK, decode=Non
         if rank > 3 and tensor.dtype in {"F8_E4M3", "F8_E5M2"}:
             raise ValueError("Higher-rank FP8 decoding is unsupported. Use raw=True.")
 
-    # Fill the innermost axes first so concatenating flattened tiles exactly
-    # reproduces storage order, including partial rows and the final tile.
     step = [1] * rank
     remaining = chunk_elements
     for axis in reversed(range(rank)):
@@ -135,7 +133,6 @@ class _Moments:
 
 def _edges(lo, hi, bins, dtype):
     if dtype.kind in "iub":
-        # Integer boundaries remain exact, even for adjacent uint64 values.
         first, width = int(lo), int(hi) - int(lo) + 1
         bins = min(bins, width)
         return [first + i * width // bins for i in range(bins + 1)]
@@ -154,8 +151,6 @@ def _scan(checkpoint, name, raw, digest, decode):
     for _, a in iter_tiles(checkpoint, name, raw=raw, decode=decode):
         x = a.reshape(-1)
         digest.update(x.view(np.uint8))
-        # Promote low-precision types before comparisons. Keep exact integers
-        # for extrema, histogram boundaries and observed order statistics.
         yield x if x.dtype.kind in "iub" else x.astype(np.float64, copy=False)
 
 
@@ -246,8 +241,6 @@ def tensor_statistics(
     edges = _edges(lo, hi, bins, x.dtype)
     cuts = np.array(edges[1:-1], dtype=x.dtype)
     counts = np.zeros(len(edges) - 1, dtype=np.int64)
-    # Drawing positions after the finite count is known avoids allocating
-    # priorities or an index vector proportional to the tensor size.
     sample_size = min(_SAMPLE, n) if any(0 < p < 100 for p in levels) else 0
     approximate = 0 < sample_size < n
     sample = np.empty(sample_size, dtype=x.dtype)
@@ -258,9 +251,6 @@ def tensor_statistics(
     )
     second = hashlib.sha256()
     seen = cursor = 0
-    # Recenter narrow ranges before conversion or normalization. Adjacent
-    # uint64 values can become identical in float64, and a large shared
-    # offset can consume the significant digits needed for a small variance.
     recenter = (
         x.dtype.kind != "b"
         and lo < hi

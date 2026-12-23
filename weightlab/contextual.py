@@ -1,14 +1,18 @@
-"""Fixed, offline arithmetic pilot on one Swift snapshot."""
+"""Offline decoder contextual study."""
 
 import argparse
 from pathlib import Path
 
 import numpy as np
 
+from .swift_settings import Study
 
-def questions():
+DEFAULTS = Study()
+
+
+def questions(count=DEFAULTS.pilot_count):
     rows = []
-    for i in range(32):
+    for i in range(count):
         a, b, c = 13 + i, 3 + i % 7, 2 + i % 5
         text, answer = [
             (
@@ -63,8 +67,8 @@ def grade(logits, keys):
     }
 
 
-def match(norms, hits, target=27):
-    size = 0.1 * norms[target]
+def match(norms, hits, target=DEFAULTS.expert, factor=DEFAULTS.factor):
+    size = abs(1 - factor) * norms[target]
     pool = [i for i, n in enumerate(norms) if i != target and n >= size and n > 0]
     if not size or len(pool) < 2:
         raise ValueError("Cannot match controls")
@@ -87,9 +91,9 @@ def main():
         args.root.resolve()
     ):
         raise ValueError("Use a new output outside the checkpoint")
-    from .swift_prefill import evaluate
+    from .adapters import evaluate_study
 
-    evaluate(args.root, args.output)
+    evaluate_study(args.root, args.output, "contextual")
 
 
 if __name__ == "__main__":

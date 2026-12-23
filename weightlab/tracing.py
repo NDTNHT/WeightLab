@@ -51,7 +51,6 @@ def _paired(blocks, item_ids, clean, variant):
 
 
 def _unit(x):
-    # Scale before squaring to avoid underflow on tiny nonzero rows.
     peak = np.abs(x).max(axis=-1, keepdims=True)
     scaled = x / np.where(peak == 0, 1, peak)
     norm = np.linalg.norm(scaled, axis=-1, keepdims=True)
@@ -71,12 +70,10 @@ def _loo_r2(x, y):
     n = len(x)
     if n < 4 or np.ptp(x) == 0 or np.ptp(y) == 0:
         return None
-    # Center and scale before using the linear model's deleted-residual identity.
     a, _ = _unit(x - x.mean())
     b, _ = _unit(y - y.mean())
     remaining = 1 - 1 / n - a**2
     if np.any(remaining <= 1e-12):
-        # The omitted point supplies essentially all predictor variation.
         return None
     residual = (b - a * (a @ b)) / remaining
     return float(1 - (residual @ residual) * ((n - 1) / n) ** 2)
@@ -86,7 +83,6 @@ def _drift(x, y, delta):
     a, u = _unit(x)
     b, v = _unit(y)
     valid = (u > 0) & (v > 0)
-    # Half squared chord equals 1 - cosine, even for very small angles.
     drift = np.minimum(2, 0.5 * np.sum((a[valid] - b[valid]) ** 2, axis=1))
     _, distance = _unit(y - x)
     return {
@@ -311,8 +307,6 @@ def _state_width(captures, blocks, item_ids, clean, variant):
 
 
 def _load(captures, **names):
-    # Only called after all tensor headers, axes and label mappings pass preflight.
-    # Checkpoint.region rechecks the shard path and file stamp on every read.
     arrays = {}
     provenance = {}
     for role, name in names.items():

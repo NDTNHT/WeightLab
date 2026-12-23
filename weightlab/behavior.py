@@ -19,7 +19,6 @@ Matrix = Annotated[
 Top = Annotated[int, Field(ge=1, le=32, strict=True)]
 Groups = Annotated[list[Name], Field(min_length=1, max_length=262144)]
 Trials = Annotated[int, Field(ge=1, le=1_000_000, strict=True)]
-# A reporting guardrail, not a guarantee of normality or tail accuracy.
 MIN_NORMAL_UNITS = 30
 
 
@@ -102,8 +101,6 @@ def activation_contrast(
         codes = {key: i for i, key in enumerate(dict.fromkeys(groups))}
         ids = np.array([codes[key] for key in groups])
         counts = np.bincount(ids)
-        # Center each group on its first difference so that constant groups
-        # with different row counts have exactly the same floating-point mean.
         _, first = np.unique(ids, return_index=True)
         origins = diff[first]
         totals = np.zeros_like(origins)
@@ -114,13 +111,11 @@ def activation_contrast(
         raise ValueError(
             "Need at least two matched pairs in distinct independent units"
         )
-    # Rescale before squaring to avoid underflow for tiny finite inputs.
     scale = np.max(np.abs(diff), axis=0)
     scaled = diff / np.where(scale > 0, scale, 1.0)
     center = scaled.mean(axis=0)
     spread = scaled.std(axis=0, ddof=1)
     mean = center * scale
-    # Use the lower tail directly to avoid cancellation in 1 - alpha.
     family = d * trials
     critical = -NormalDist().inv_cdf(0.025 / family)
     half = critical * spread / sqrt(n) * scale
@@ -225,13 +220,11 @@ def _paired(baseline: Scores, edited: Scores, trials: int = 1) -> dict[str, obje
     counts = Counter(zip(baseline, edited))
     gains, losses = counts[False, True], counts[True, False]
     m = gains + losses
-    # Exact two-sided McNemar test. Keep the binomial tail in integers until division.
     term = tail = 1
     for j in range(1, min(gains, losses) + 1):
         term = term * (m - j + 1) // j
         tail += term
     delta = (gains - losses) / n
-    # Paired differences are in [-1,1]. Hoeffding plus union bound across trials.
     half = sqrt(2 * log(40 * trials) / n)
     numerator = 2 * trials * tail
     denominator = 1 << m

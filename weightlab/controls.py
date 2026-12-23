@@ -94,7 +94,7 @@ def random_control_distribution(
         raise ValueError("Reduce slice, inputs, count or candidates to fit work budget")
 
     edited, encoding = round_edit(w, w + update, precision, scale, zero_point)
-    edited[edited == 0] = 0.0  # Do not count signed zeros as different edits.
+    edited[edited == 0] = 0.0
     delta = edited - w
     size = float(np.linalg.norm(delta))
     if not size:
@@ -117,8 +117,6 @@ def random_control_distribution(
         best = None
         rows_first = rng.random() < 0.5
         for trial in range(candidates):
-            # Dense rotations often inflate rank after rounding. Coordinate
-            # bases on one side bound the rank of the realized edit as well.
             left = _basis(rng, h, rank)
             right = _basis(rng, width, rank)
             method = "dense"
@@ -134,7 +132,6 @@ def random_control_distribution(
                     w, w + proposal, precision, encoding["scale"], zero_point
                 )
             except ValueError:
-                # The shared scale can make a particular direction overflow.
                 continue
             change = values - w
             norm = float(np.linalg.norm(change))
@@ -189,7 +186,6 @@ def random_control_distribution(
         "norm_tolerance": norm_tolerance,
         "encoding": encoding,
     }
-    # Keep prior experiment IDs replayable when matching is best-effort.
     if activation_abs_tolerance is not None:
         settings["activation_abs_tolerance"] = activation_abs_tolerance
     target_id = digest(edited, wide=True)

@@ -12,16 +12,16 @@ from uuid import uuid4
 
 from mcp.types import ToolAnnotations
 
-from .job_worker import parse_options
+from .job_worker import parse_options, study_fields
 
 KINDS = {
     "router": "Phase 3: single main router on embeddings, not inference",
-    "scan": "Phase 3B: all-layer projection and routing scan; reads ~60 GiB on Swift",
+    "scan": "Phase 3B: all-layer projection and routing scan; reads all routed projections",
     "functional": "Phase 4: routed mixture on embeddings or contextual captures",
-    "contextual": "Phase 5: fixed CUDA pilot with paired edits and router captures",
-    "confirm": "Phase 6: CUDA sweep and held-out confirmation (long running)",
-    "reliability": "Phase 7: CUDA rotations, calibration, direct answers and layer interventions",
-    "block_replay": "Swift GPU: temporarily edit one text decoder block. Replay all later blocks and compare A-D scores. Use a relative parameter name or operation=residual.",
+    "contextual": "Phase 5: decoder pilot with paired edits and input captures",
+    "confirm": "Phase 6: decoder sweep and held-out confirmation (long running)",
+    "reliability": "Phase 7: answer rotations, calibration, direct answers and layer interventions",
+    "block_replay": "Temporarily edit one text decoder block. Replay all later blocks and compare A-D scores. Use a relative parameter name or operation=residual.",
 }
 GPU = {"contextual", "confirm", "reliability", "block_replay"}
 LIMIT = 32
@@ -51,7 +51,6 @@ def _worker(cp, output, settings, capture):
             **os.environ,
             "HF_HUB_OFFLINE": "1",
             "TRANSFORMERS_OFFLINE": "1",
-            "OPENBLAS_NUM_THREADS": "2",
             "PYTHONIOENCODING": "utf-8",
         },
         text=True,
@@ -99,12 +98,73 @@ class Jobs:
                 kinds[k] = replay_catalog(self.cp, enabled, description)
                 continue
             defaults = parse_options({"kind": k}, allow_gpu=True) if enabled else {}
+            if k in GPU and enabled:
+                from .adapters import adapter
+                from .job_worker import _GPU
+
+                try:
+                    backend, _, depth = adapter(self.cp)
+                    description += f". {backend}, {depth} blocks. " + (
+                        "Scales decoder residual updates."
+                        if backend == "transformers"
+                        else "Scales a router row."
+                    )
+                except (ValueError, TypeError, AttributeError) as exc:
+                    enabled = False
+                    description += f". {exc}"
+            if k not in GPU and hasattr(self.cp, "tensors"):
+                from .expert_scan import layout, router_layers, router_names, scan_count
+
+                try:
+                    layers = router_layers(self.cp)
+                    vocab = self.cp.tensors[router_names(self.cp)[0]].shape[0]
+                    if k == "router":
+                        defaults.update(layer=layers[0], count=min(128, vocab))
+                    else:
+                        layout(self.cp)
+                        if k == "scan":
+                            defaults.update(count=scan_count(vocab))
+                    description += f". {len(layers)} routed blocks."
+                except (
+                    ValueError,
+                    TypeError,
+                    AttributeError,
+                    KeyError,
+                    IndexError,
+                ) as exc:
+                    enabled = False
+                    description += f". {exc}"
+            if k == "router":
+                from .expert_scan import routing_top_k
+
+                try:
+                    defaults["top_k"] = routing_top_k(self.cp)
+                except (ValueError, TypeError, AttributeError):
+                    description += (
+                        ". Supply top_k explicitly (no unambiguous routing config)."
+                    )
+                description += " Null controls uses up to eight other experts."
+            elif k == "functional":
+                description += ". Automatic start skips both default scan windows for embeddings or starts at zero for captures. Null layers selects first, middle and last or all captured layers. Null count uses remaining rows up to the probe limit. Null controls uses up to eight other experts."
             kinds[k] = {
                 "description": description,
                 "enabled": enabled,
                 "gpu": k in GPU,
                 "defaults": {key: v for key, v in defaults.items() if key != "kind"},
             }
+            if k in GPU and enabled:
+                from .swift_settings import resolve
+
+                fields = study_fields(k, backend)
+                schema = _GPU.model_json_schema()["properties"]
+                opts = resolve(depth, backend, resolve_device=False).model_dump(
+                    mode="json"
+                )
+                kinds[k].update(
+                    backend=backend,
+                    options={f: schema[f] for f in sorted(fields)},
+                    defaults={f: opts[f] for f in sorted(fields)},
+                )
         return {
             "experiments": kinds,
             "checkpoint": self.cp.identity,
@@ -127,15 +187,21 @@ class Jobs:
             options = {}
         if not isinstance(options, dict) or "kind" in options:
             raise ValueError("Specify kind separately")
-        if capture_job_id is not None:
-            if kind != "functional":
-                raise ValueError("Only functional replay accepts captures")
-            options = {"count": 32, "start": 0, **options}
+        if capture_job_id is not None and kind != "functional":
+            raise ValueError("Only functional replay accepts captures")
         settings = parse_options({"kind": kind, **options}, allow_gpu=self.gpu)
         if kind == "block_replay":
             from .block_replay import ReplayPlan
 
             ReplayPlan.model_validate(options).preflight(self.cp)
+        elif kind in GPU and hasattr(self.cp, "tensors"):
+            from .adapters import adapter
+            from .swift_settings import resolve
+
+            backend, _, depth = adapter(self.cp)
+            if options.keys() - study_fields(kind, backend):
+                raise ValueError("Unsupported option for this adapter")
+            resolve(depth, backend, options, resolve_device=False)
         with self.lock:
             if self.closed or self.active:
                 raise ValueError("Server closed or experiment already running")
@@ -145,6 +211,10 @@ class Jobs:
                 if prev["kind"] != "contextual" or prev["status"] != "completed":
                     raise ValueError(
                         "Use a completed contextual job for functional replay"
+                    )
+                if prev.get("result", {}).get("summary", {}).get("capture_kind"):
+                    raise ValueError(
+                        "Functional replay requires router inputs, not decoder block inputs"
                     )
                 capture = self.directory / capture_job_id / "captures"
                 if capture.resolve() != capture or not capture.is_dir():

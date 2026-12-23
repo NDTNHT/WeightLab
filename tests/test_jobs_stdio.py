@@ -12,6 +12,9 @@ from safetensors.numpy import save_file
 def test_jobs_stdio(tmp_path):
     root = tmp_path / "tiny Swift"
     root.mkdir()
+    (root / "config.json").write_text(
+        json.dumps({"text_config": {"num_experts_per_tok": 3}}), encoding="utf-8"
+    )
     rng = np.random.default_rng(42)
     router = "model.language_model.layers.0.mlp.gate.weight"
     embedding = "model.language_model.embed_tokens.weight"
@@ -32,5 +35,6 @@ def test_jobs_stdio(tmp_path):
     (report,) = (work / "jobs").rglob("report.json")
     spec = json.loads(report.read_text(encoding="utf-8"))["spec"]
     assert spec["router"] == router
+    assert spec["top_k"] == 3
     assert spec["embedding"] == embedding
     assert len(spec["tokens"]) == 4
