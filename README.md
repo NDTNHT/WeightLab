@@ -1,206 +1,196 @@
 # WeightLab
 
-Inspect a neural network parameter down to the bytes in its SafeTensors shard, then measure how the surrounding matrix differs from a reference. WeightLab runs on CPU as a local [Model Context Protocol](https://modelcontextprotocol.io/) server. The [agent skill](skills/neural-weight-analysis/SKILL.md) explains how to choose a measurement and interpret its limits.
+WeightLab gives AI agents a way to inspect raw [SafeTensors](https://huggingface.co/docs/safetensors/) weights, compare checkpoints and preview edits. It runs locally on CPU as a [Model Context Protocol](https://modelcontextprotocol.io/) (MCP) server. The companion [agent skill](skills/neural-weight-analysis/SKILL.md) explains how to choose a measurement and interpret the result.
 
-WeightLab memory-maps checkpoint files read-only. It never imports model code. You can preview a budgeted mixed-precision edit without saving anything. Saving an experiment writes a recipe to SQLite and leaves the checkpoint unchanged.
+You can trace a single parameter to its bytes on disk, find the blocks with the largest quantization error, or ask how a change to one expert affects its output on supplied inputs. **Checkpoint files stay read-only.** A saved edit is a recipe that WeightLab can replay against the original weights.
 
-## Try the demo
+[Quick start](#quick-start) · [Connect Codex](#connect-codex) · [Preview an edit](#preview-an-edit) · [Use your own checkpoint](#use-your-own-checkpoint) · [Tool guide](#tool-guide)
 
-From a checkout with [uv](https://docs.astral.sh/uv/) and Python 3.11 or newer, run the following commands in a terminal. The demo creates four synthetic tensors in a fresh directory. It requires no model download, GPU or MCP client.
+## Quick start
+
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and use Python 3.11 or newer. The demo generates four synthetic mixture-of-experts (MoE) tensors. It needs no model download, GPU, PyTorch installation or MCP client.
 
 ```sh
+git clone https://github.com/NDTNHT/WeightLab.git
+cd WeightLab
 uv sync --locked
 uv run --locked python -m weightlab.demo demo-model --report
 ```
 
-The report shows one router weight and the spectrum and distribution of its entire 3 × 4 matrix. Check these values against your output.
+The last command creates a **new** directory and prints a JSON report. If `demo-model` already exists, reuse it for the steps below or choose a fresh directory for another report.
+
+Look for `model.layers.0.mlp.gate.weight`, the 3 × 4 router matrix. The report connects a single stored value to the spectrum of the whole matrix.
 
 | Measurement | Expected result |
-|---|---|
-| F32 at zero-based row 1, column 2 | −1.6434813737869263 |
-| Little-endian bytes | `99 5d d2 bf` |
-| Matrix mean | −0.51330549 |
-| Frobenius norm | 2.93301441 |
+| --- | --- |
+| F32 value at row 1, column 2, counting from zero | `-1.6434813737869263` |
+| Four bytes in storage order | `99 5d d2 bf` |
+| Singular values, largest first | `2.28659`, `1.76238`, `0.51778` |
+| Components needed to reach 95% of squared singular-value energy | 2 of 3 |
 
-Choose a different output directory to regenerate the demo. This fixture demonstrates measurement only. It cannot generate text or establish model quality.
+The first two components account for most of the matrix's energy. Whether a rank-two approximation would preserve routing decisions depends on the inputs and the margins between router scores.
 
-## Connect an MCP client
+## Connect Codex
 
-On Linux or macOS, register the demo server with Codex from the repository root.
+Run **one** of the following blocks from the repository root with the [Codex CLI](https://developers.openai.com/codex/cli/) installed. Codex starts the server over standard input and output (stdio). Absolute paths let it work from other directories.
 
-```sh
-codex mcp add weightlab -- "$PWD/.venv/bin/weightlab" --checkpoint "$PWD/demo-model"
-```
-
-Optionally copy the [skill directory](skills/neural-weight-analysis) to `~/.agents/skills/neural-weight-analysis` if that destination is unused.
-
-On Windows, use PowerShell. To connect Codex, run the following from the repository root. Replace the demo directory with an absolute SafeTensors directory for real work. These commands register a server and copy a skill into your user profile. The copy refuses to overwrite an existing skill.
+**Windows PowerShell**
 
 ```powershell
-$exe = (Resolve-Path .venv/Scripts/weightlab.exe).Path
-$model = (Resolve-Path demo-model).Path
-codex mcp add weightlab -- $exe --checkpoint $model
+$python = (Resolve-Path ".venv/Scripts/python.exe").Path
+$model = (Resolve-Path "demo-model").Path
+codex mcp add weightlab -- "$python" -I -B -m weightlab.server --checkpoint "$model"
+codex mcp get weightlab
+```
+
+**Linux or macOS**
+
+```sh
+codex mcp add weightlab -- "$PWD/.venv/bin/python" -I -B -m weightlab.server --checkpoint "$PWD/demo-model"
+codex mcp get weightlab
+```
+
+Open a fresh Codex session and try this prompt.
+
+> Use WeightLab to find `model.layers.0.mlp.gate.weight`. Read row 1, column 2 using zero-based indices. Report the shard, byte offset, dtype, hex bytes and value. Then compute the singular values of the full matrix. Save nothing.
+
+To reproduce the byte lookup directly, pass these arguments to `inspect_region`. Each range includes its start and excludes its end.
+
+```json
+{
+  "region": {
+    "name": "model.layers.0.mlp.gate.weight",
+    "bounds": [[1, 2], [2, 3]]
+  }
+}
+```
+
+The first preview entry should contain `"hex_bytes": "995dd2bf"`. The file offset comes from the shard header and can vary between files.
+
+<details>
+<summary>Optional · Install the neural-weight-analysis skill</summary>
+
+The server provides the tools. The skill adds instructions for choosing selectors, checking alignment and reporting uncertainty. Copy the [entire skill directory](skills/neural-weight-analysis), including its reference guides, into your personal skills folder. These commands preserve an existing installation.
+
+**Windows PowerShell**
+
+```powershell
 $skills = Join-Path $HOME ".agents/skills"
-New-Item -ItemType Directory -Force -Path $skills | Out-Null
 $dest = Join-Path $skills "neural-weight-analysis"
-if (Test-Path $dest) { throw "Skill already exists" }
-Copy-Item -LiteralPath skills/neural-weight-analysis -Destination $dest -Recurse
+New-Item -ItemType Directory -Force -Path $skills | Out-Null
+if (Test-Path -LiteralPath $dest) { throw "Skill already exists" }
+Copy-Item -LiteralPath "skills/neural-weight-analysis" -Destination $dest -Recurse
 ```
 
-Open a fresh session and try this prompt.
+**Linux or macOS**
 
-> Use $neural-weight-analysis to locate model.layers.0.mlp.gate.weight. Inspect the stored value at row 1, column 2 and report the file offset, raw bytes and dtype. Summarize the full matrix and its spectrum.
-
-For any stdio MCP client, configure the absolute path to `.venv/Scripts/weightlab.exe` on Windows or `.venv/bin/weightlab` on Unix as the command. Pass `["--checkpoint", "/absolute/model"]` as arguments. Optional flags are `--reference DIR` for aligned higher precision weights, `--captures DIR` for named observation tensors, and `--db FILE` for SQLite evidence (default `~/.weightlab/experiments.sqlite3`). Choose trusted input directories and a private database outside them. The server waits for MCP messages on stdin.
-
-## Default tools
-
-The 24 default tools support raw storage, numerical and functional analysis, plus reversible experiments. Graded evaluation is an [optional extension](#optional-evaluation).
-
-| Task | MCP calls | Interpretation |
-|---|---|---|
-| Locate weights | checkpoint_summary, checkpoint_digest, tensor_inventory, tensor_preview | Header inventory and up to 64 values or stored bytes |
-| Inspect arbitrary axes | inspect_region, compare_tensor_storage | Exact bytes, coordinates, storage digests, extrema, nonfinite counts and bitwise differences |
-| Compare weights | matrix_stats, matrix_spectrum, compare_matrices | Slice statistics, exact thin SVD, principal angles and optional shared-input drift |
-| Intervene locally | expert_replay | Bias-free SwiGLU replay, optional donor feature, scaling and matched random control |
-| Analyze observations | activation_summary, activation_contrast, routing_summary, analyze_capture | Matched feature differences, router margins, co-selection and drift |
-| Test a change | propose_patch, verify_patch | Budgeted mixed-precision overlay and replay verification |
-| Retain evidence | save_evidence, search_evidence, read_record, compare_records | Searchable, checkpoint-scoped local records, including failures |
-| Scan a whole tensor | tensor_statistics | Finite counts, moments, extrema, histograms and percentiles |
-| Screen a checkpoint | compare_layers, quantization_error | Layer aggregates and worst aligned blocks |
-| Estimate leading components | randomized_spectrum | Seeded streamed SVD and residual energy |
-
-### Large checkpoints
-
-- `tensor_statistics` scans finite values in bounded tiles. Histograms cover the full finite population. Interior percentiles use the empirical inverse CDF through 65,536 finite values. Larger populations use 65,536 draws with replacement and PCG64 seed 0. The reported 95% bound applies to CDF probability. Minima and maxima remain exact.
-- With `--reference`, call `compare_layers` with `{"query":"mlp","by_layer":true,"limit":1}` to scan all matching tensors in one layer. Follow `next_offset`. The default pages by tensor and aggregates only the current page. Check exclusions and auxiliary tensors. Verify vocabulary, axis and expert order. Sampled alignment diagnostics can miss permutations.
-- `quantization_error` ranks blocks by RMSE. Use the pre-quantization checkpoint as the reference to isolate rounding error. See the [FP8 guide](skills/neural-weight-analysis/references/quantization.md).
-- `randomized_spectrum` estimates leading values in repeated passes. Repeat with different seeds and check cutoff gaps before interpreting subspace rotation. See [matrix analysis](skills/neural-weight-analysis/references/matrix-analysis.md).
-- `checkpoint_digest` reads all configured files for a content hash independent of directory and timestamps. The fast checkpoint identity uses metadata and headers. It cannot detect every payload change.
-
-### Privacy and persistence
-
-A connected MCP client can read selected weights and captures. Its provider may receive tool results. Use trusted clients and private input directories. Inspection and previews leave an absent database absent. Only explicit saves create records. Use `compare_records` with 2–8 distinct IDs, baseline first. See [experiment guidance](skills/neural-weight-analysis/references/experiments.md).
-
-### Inspect exact storage
-
-Pass this to `inspect_region` on the demo to select one element of a two-dimensional tensor.
-
-```json
-{"region":{"name":"model.layers.0.mlp.gate.weight","bounds":[[1,2],[2,3]]}}
+```sh
+mkdir -p "$HOME/.agents/skills"
+dest="$HOME/.agents/skills/neural-weight-analysis"
+if [ -e "$dest" ] || [ -L "$dest" ]; then
+  echo "Skill already exists"
+else
+  cp -R skills/neural-weight-analysis "$dest"
+fi
 ```
 
-The result includes absolute coordinates, the zero-based byte offset within the shard, little-endian hex, unscaled value and SHA-256 of the selected bytes in row-major order. Integers outside the JSON safe range use decimal strings. Finite extrema and counts cover the whole selection. The preview returns up to 64 entries per call. Use next_offset as offset to page it.
+Start a new session and invoke `$neural-weight-analysis` by name.
 
-Use one half-open range per axis for any rank, including convolution kernels and stacks with arbitrary axis meanings. Omit bounds for a small whole tensor. Scalars also accept an empty bounds list. Narrow the bounds for large tensors before paging.
+</details>
 
-To compare two regions without assuming an architecture, pass this to `compare_tensor_storage`.
+## Preview an edit
+
+What happens if you reduce the second row of expert 0's gate projection by 2% and round the changed weights to FP16? Send this request to `propose_patch` on the demo.
 
 ```json
 {
-  "left":{"name":"model.layers.0.mlp.gate.weight","bounds":[[0,1],[0,4]]},
-  "right":{"name":"model.layers.0.mlp.gate.weight","bounds":[[1,2],[0,4]]}
+  "matrix": {
+    "name": "model.layers.0.mlp.experts.gate_proj.weight",
+    "expert": 0
+  },
+  "edit": {"operation": "row", "index": 1, "factor": 0.98},
+  "precision": "fp16",
+  "hypothesis": "Measure the effect of FP16 rounding on a 2% reduction in gate row 1.",
+  "limits": {"relative_norm": 0.05, "max_abs": 0.1, "changed": 4},
+  "persist": false
 }
 ```
 
-The tool counts differing bytes and elements, including signed zero and NaN payloads. Shapes and stored dtypes must match. To compare checkpoints add `"source":"reference"` to one region and configure `--reference`. Compare scale tensors separately. For comparisons across precisions use decoded matrices.
+The demo changes **4 weights**. The largest absolute change is about `0.006685`. The Frobenius norm of the change is about **0.80%** of the original 6 × 4 projection's norm. The 2% factor applies to one row, while the relative norm covers the entire selected matrix.
 
-### Select a decoded matrix
+WeightLab checks all three limits after rounding. A successful preview returns `"patch": null` and creates no record. If you want to save the experiment, repeat the request with `"persist": true`. Pass the returned ID to `verify_patch`, then add it as `patch` to the exact target selector for comparison or replay. Omit the ID to read the clean weights.
 
-F64 reads preserve double precision. For F64 inputs, choose an explicit edit precision to preserve untouched values. For matched activation contrasts, use `groups` for correlated rows and `trials` for planned comparisons. See the [capture guide](skills/neural-weight-analysis/references/functional-analysis.md).
+A recipe requires the original files. WeightLab does not export a merged checkpoint, change an inference server or train a model. See [experiments and records](skills/neural-weight-analysis/references/experiments.md) for supported edits, rounding and verification.
 
-Use exact names from the inventory. Ranges are zero-based and stop before the second index. A selector can be reused across calls. For example, pass this to matrix_stats on the demo.
+## Use your own checkpoint
 
-```json
-{"matrix":{"name":"model.layers.0.mlp.experts.gate_proj.weight","expert":0,"rows":[0,6]}}
-```
+Replace the demo path with a trusted local **directory** containing SafeTensors files. WeightLab reads `model.safetensors.index.json` when present and otherwise discovers `*.safetensors` in that directory. It reads headers first and memory-maps weights on demand without importing model code.
 
-A Qwen4 checkpoint may have `model.language_model.layers.0.mlp.experts.gate_up_proj` shaped [256,1024,2048]. Select expert 0 and rows [0,512] or [512,1024] for its two halves. Verify the gate/up order in the implementation. The corresponding down projection may be [256,2048,512]. Separately named rank-two expert tensors take no expert argument. Distinguish MTP and backbone prefixes.
-
-The reader uses the weight map when present, otherwise all SafeTensors files in the directory. Auxiliary tensors, scales, adapters and embeddings count toward stored elements. Inferred roles are hints. Selections are limited to 4 million elements. SVD requires a short axis up to 2048 and long axis up to 65536. FP8 E4M3/E5M2 decoding multiplies by a matching `_scale_inv` block grid using configured weight_block_size. Unpacked integer weights require an explicit decoding rule for numerical analysis. GGUF and packed low-bit reconstruction are unsupported. To measure quantization error use an aligned higher precision reference with source set to reference. Compare corresponding rows under the same inputs.
-
-### Choose input and edit precision
-
-Input decoding and edit rounding are independent. For example, pass the following to `propose_patch` to decode unsigned weights and preview an FP16 change. Replace the example name and quantization parameters with those of your model.
-
-```json
-{
-  "matrix":{"name":"layer.weight","decode":{"scale":0.025,"zero_point":128}},
-  "edit":{"operation":"row","index":1,"factor":0.98},
-  "precision":"fp16",
-  "hypothesis":"Measure row sensitivity after FP16 rounding",
-  "persist":false
-}
-```
-
-| Input | How to read it |
-|---|---|
-| FP16, BF16, FP32, FP64 | Automatic |
-| FP8 E4M3FN or E5M2 | Automatic with the configured inverse scale grid, or specify `decode` explicitly. Use scale 1 for known unscaled values. |
-| Signed and unsigned 8, 16 or 32 bit integers | Set `decode` to compute `(code - zero_point) * scale`. For plain integers use `{"scale":1}`. |
-| 64-bit integers, booleans | Raw inspection only |
-
-A scale can be a positive number or a floating tensor name. For block scales use `{"scale":"layer.scales","block_size":[128,128]}`. The grid must cover the full matrix, with a leading expert axis for stacks. Use `[1, full_column_count]` for per-row scales. The zero point is a single integer, default 0. Check the model's conventions before choosing scales.
-
-Matrix selectors accept `decode` for preview, statistics, comparisons, spectra, replay and edits. Whole-tensor `tensor_statistics` and `randomized_spectrum` take `decode` at the top level. For `quantization_error`, use separate `decode` and `reference_decode` arguments. Bulk `compare_layers` still skips integer storage.
-
-| Output precision for `propose_patch` | Rounding |
-|---|---|
-| `fp64`, `fp32`, `fp16`, `bf16` | Cast edited coordinates to the requested format |
-| `fp8`, `fp8_e4m3`, `fp8_e5m2` | Scaled E4M3FN (also `fp8`) or E5M2 |
-| `int4`, `int8`, `uint8`, `int16`, `int32` | Round to nearest with ties to even. INT4 simulates codes from -8 to 7 without packing. |
-
-Explicit precision uses FP64 arithmetic before rounding. Only coordinates whose proposed values differ are rounded. FP8 and integer edits use a single output `scale` across those coordinates, automatically fitted unless supplied. Set a top-level `zero_point` such as 128 for signed values in UINT8. Overflow fails the preview. Check `rounded_back` for edits erased by rounding and `changed` for actual changes. Budgets apply to the decoded result after rounding. Saved recipes retain the scale and encoding hash. The replayed matrix contains decoded values in FP64.
-
-Omitting precision keeps legacy FP32 behavior for automatic reads. Explicit `decode` defaults to an FP64 edit. These settings simulate weight storage precision in an overlay. They do not change inference arithmetic or write model files.
-
-### Preview and replay a patch
+For another stdio MCP client, use the virtual environment's Python executable as the command. This example configures a quantized checkpoint and its higher-precision reference. Replace all paths with absolute paths on your machine.
 
 ```json
 {
-  "matrix":{"name":"model.layers.0.mlp.experts.gate_proj.weight","expert":0},
-  "edit":{"operation":"row","index":1,"factor":0.98},
-  "hypothesis":"Measure sensitivity to a small decrease in the second gate channel",
-  "limits":{"relative_norm":0.05,"max_abs":0.1,"changed":4},
-  "persist":false
+  "mcpServers": {
+    "weightlab": {
+      "command": "/absolute/path/WeightLab/.venv/bin/python",
+      "args": [
+        "-I", "-B", "-m", "weightlab.server",
+        "--checkpoint", "/models/quantized",
+        "--reference", "/models/original"
+      ]
+    }
+  }
 }
 ```
 
-Use scale, row, column, weight (index and column), singular (descending index), or rank_one (add factor times the outer product of left and right). With persist enabled add the returned patch ID to the identical target selector for comparison or replay. Omit it for the clean matrix. No global patch state exists. The checkpoint identity uses headers, config, sizes and timestamps. Patch verification also checks selected raw bytes and decoded before/after digests. A different SVD backend may cause an exact replay mismatch. Recipes require the original files. There is no merged checkpoint export.
+| Server argument | Purpose |
+| --- | --- |
+| `--checkpoint DIR` | Required base checkpoint for inspection and edits |
+| `--reference DIR` | Second checkpoint for aligned comparisons |
+| `--captures DIR` | Named SafeTensors observations from an external inference run |
+| `--db FILE` | SQLite records, defaulting to `~/.weightlab/experiments.sqlite3` |
+| `--evaluation` | Enable four additional tools for externally graded outcomes |
 
-## Record observations
+**Privacy.** A connected agent can request weights and captures. Its provider may receive tool results. Choose a trusted client and keep the database outside all checkpoint and capture directories. Inspection and previews leave the database untouched.
 
-Use `save_evidence` with level, question and results. A storage or numerical report can stand alone. Include the selector and representation in results. Settings, dataset and patch ID are optional. The database groups records by base checkpoint identity. Keep both identities in cross-checkpoint reports.
+### Compare two checkpoints
 
-## Optional activation capture
+1. Call `checkpoint_summary` and `tensor_inventory` for each source. Verify model revision, vocabulary, axis order and expert order. Matching shapes alone cannot establish correspondence.
+2. Run `compare_layers` with `{"query":"mlp","by_layer":true,"limit":1}`. Follow `next_offset` and review skipped tensors before ranking layers across the checkpoint.
+3. Use `compare_matrices` for a closer look. Set `"source":"reference"` **inside the reference selector**. Both selectors otherwise read from the base. Supply the same input rows to measure output drift.
+4. For a known pre-quantization reference, use `quantization_error` to rank blocks by RMSE. Supply `block_size` if the checkpoint omits it. Record the grid and check for other changes such as fine-tuning or adapter merges.
 
-Use the optional [PyTorch helpers](weightlab/runtime.py) in an existing trusted eager inference process with WeightLab, SafeTensors and PyTorch installed. Pick a tensor-valued module returning [batch, sequence, hidden]. The helper captures the pre-intervention output at one token per call. Choose the correct module boundary for expert inputs. Tuple outputs, flattened routed batches and fused inference kernels need model-specific adapters.
+<details>
+<summary>Supported formats, precision and size limits</summary>
 
-```python
-import torch
-from weightlab.runtime import observe, save_captures
+- **Stored values.** `inspect_region` works across arbitrary axes. `compare_tensor_storage` requires equal shapes and stored dtypes. Inspect scale tensors separately. Equal FP8 bytes can decode to different values.
+- **Decoded values.** FP16, BF16, FP32 and FP64 work directly. FP8 E4M3FN and E5M2 use matching `_scale_inv` grids and `weight_block_size` or an explicit decoding rule. Unpacked 8-, 16- and 32-bit integers require `decode` with a verified scale and zero point. Bulk layer comparisons skip integers. Booleans and 64-bit integers support raw inspection only. GGUF and packed low-bit reconstruction are unsupported.
+- **Edits.** Input decoding and output precision are independent. Explicit precision computes the edit in FP64 and rounds changed coordinates only. INT4 simulates unpacked codes. Check `rounded_back` for changes erased by rounding.
+- **Selections.** Direct selections allow up to 4,000,000 elements. Paging changes the preview size only. Use `expert` for expert-first rank-three stacks. Matrix indices are relative to the selected slice.
+- **Large matrices.** Exact SVD requires a short axis of at most 2,048 and a long axis of at most 65,536 within the selection limit. Use `randomized_spectrum` for approximate leading components and `tensor_statistics` for streamed distributions. Above 65,536 finite values, interior percentiles use a seeded sample.
+- **Identity.** The fast checkpoint identity covers metadata, file information and headers. `checkpoint_digest` reads the full checkpoint for a content hash.
 
-model.eval()
-with torch.inference_mode():
-    with observe(module, token=-1) as clean:
-        model(**clean_batch, use_cache=False)
-    with observe(module, token=-1) as noisy:
-        baseline = model(**noisy_batch, use_cache=False)
-    with observe(module, token=-1, feature=1, donor=clean[0]):
-        patched = model(**noisy_batch, use_cache=False)
-save_captures("run-001", clean=clean, noisy=noisy)
-```
+</details>
 
-Use aligned batches and a module called once for this example. Reset recurrent state between runs. Start the server with `--captures run-001` and pass `{"analysis":"activation","observed":{"name":"noisy"},"reference":{"name":"clean"}}` to analyze_capture. Contrast requires multiple matched success/failure rows. Routing requires full normalized probabilities. Compare changes at successive observation points to trace downstream drift.
+## Tool guide
 
-## Optional evaluation
+The default server exposes 24 tools. Each guide includes request examples and checks for interpreting the results.
 
-Start the server with `--evaluation` to add `behavioral_contrast`, `paired_evaluation`, `expert_interaction` and `rank_candidates`. Existing clients using these calls need this flag. The default `activation_contrast` accepts observed and reference arrays without success labels. Reasoning improvement is one possible downstream application. The core has no target benchmark or preferred direction of change.
+| Question | Start with | Guide |
+| --- | --- | --- |
+| Which bytes differ, and where? | `inspect_region`, `compare_tensor_storage`, `tensor_statistics` | [Storage](skills/neural-weight-analysis/references/storage.md) |
+| Which layers or directions changed? | `compare_layers`, `compare_matrices`, `matrix_spectrum` | [Matrix analysis](skills/neural-weight-analysis/references/matrix-analysis.md) |
+| Where is quantization error largest? | `quantization_error` | [Quantization](skills/neural-weight-analysis/references/quantization.md) |
+| Did activations, routing or an expert's output change? | `analyze_capture`, `routing_summary`, `expert_replay` | [Functional analysis](skills/neural-weight-analysis/references/functional-analysis.md) |
+| Can I reproduce a proposed change? | `propose_patch`, `verify_patch`, `compare_records` | [Experiments](skills/neural-weight-analysis/references/experiments.md) |
+| Does a change improve outcomes? | `paired_evaluation` with `--evaluation` | [Interpretation](skills/neural-weight-analysis/references/interpretation.md) |
 
-For paired_evaluation supply e.g. `{"baseline":[false,true],"edited":[true,true],"split":"development","trials":1}`. Grade identical item IDs independently with matched budgets before supplying booleans. Track IDs, dataset versions, seeds, grading, controls and split separation externally. Use calibration/development for candidate selection, then test a frozen candidate once on untouched examples and regression domains. The tools cannot detect leaked items or certify grading. The database stores caller-supplied evidence labels.
+### From weights to behavior
 
-Full-model inference, automatic grading, training, cache management and permanent checkpoint exports are outside this release.
+To measure activation drift, use matched observations from the same module and token positions. The optional [PyTorch helpers](weightlab/runtime.py) capture outputs from an existing eager inference process. `activation_contrast` accepts paired observed and reference rows. `behavioral_contrast` requires success and failure labels. For routing, supply full normalized probabilities before top-k selection.
+
+Weight differences alone cannot establish model quality. With `--evaluation`, WeightLab adds `behavioral_contrast`, `paired_evaluation`, `expert_interaction` and `rank_candidates`. Run and grade examples externally. Join results by unique item ID before passing score arrays in identical order. Reserve untouched examples for a final check after selecting a candidate.
 
 ## Development
 
-See [Contributing](CONTRIBUTING.md) for test commands, packaging and safe bug reports.
+See [Contributing](CONTRIBUTING.md) for the test suite, packaging commands and instructions for reporting bugs with synthetic data.
