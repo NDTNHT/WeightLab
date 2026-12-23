@@ -20,7 +20,7 @@ def _tensor(checkpoint, name):
     return tensor
 
 
-def iter_tiles(checkpoint, name, *, raw=False, chunk_elements=_CHUNK):
+def iter_tiles(checkpoint, name, *, raw=False, chunk_elements=_CHUNK, decode=None):
     """Yield contiguous (half-open bounds, values) tiles with all axes intact.
 
     A rank-three tensor is scanned one plane at a time, without assigning any
@@ -31,8 +31,10 @@ def iter_tiles(checkpoint, name, *, raw=False, chunk_elements=_CHUNK):
     tensor = _tensor(checkpoint, name)
     shape = tensor.shape
     rank = len(shape)
+    if decode and (rank > 3 or raw):
+        raise ValueError("Explicit decoding requires rank <= 3 and raw=False")
     if not raw:
-        if tensor.dtype.startswith(("I", "U", "BOOL")):
+        if not decode and tensor.dtype.startswith(("I", "U", "BOOL")):
             raise ValueError("Integer/boolean storage requires raw=True")
         if rank > 3 and tensor.dtype in {"F8_E4M3", "F8_E5M2"}:
             raise ValueError("Higher-rank FP8 decoding is unsupported. Use raw=True.")
@@ -60,6 +62,7 @@ def iter_tiles(checkpoint, name, *, raw=False, chunk_elements=_CHUNK):
         else:
             a = checkpoint.read(
                 name,
+                **({"decode": decode} if decode else {}),
                 expert=start[0] if rank == 3 else None,
                 rows=bounds[0] if rank == 1 else bounds[-2] if rank else None,
                 cols=bounds[-1] if rank >= 2 else None,
@@ -147,8 +150,8 @@ def _edges(lo, hi, bins, dtype):
     return np.unique(edges).tolist()
 
 
-def _scan(checkpoint, name, raw, digest):
-    for _, a in iter_tiles(checkpoint, name, raw=raw):
+def _scan(checkpoint, name, raw, digest, decode):
+    for _, a in iter_tiles(checkpoint, name, raw=raw, decode=decode):
         x = a.reshape(-1)
         digest.update(x.view(np.uint8))
         # Promote low-precision types before comparisons. Keep exact integers
@@ -163,6 +166,7 @@ def tensor_statistics(
     bins: int = 32,
     percentiles: list[float] | None = None,
     raw: bool = False,
+    decode=None,
 ):
     """Summarize a complete tensor in two bounded passes over finite values.
 
@@ -183,7 +187,7 @@ def tensor_statistics(
     zeros = nan = pos_inf = neg_inf = offset = 0
     lo = hi = lo_index = hi_index = None
     first = hashlib.sha256()
-    for x in _scan(checkpoint, name, raw, first):
+    for x in _scan(checkpoint, name, raw, first, decode):
         mask = np.isfinite(x)
         valid = x if mask.all() else x[mask]
         if valid.size != x.size:
@@ -211,7 +215,8 @@ def tensor_statistics(
         "representation": "stored, unscaled" if raw else "decoded",
         "value_dtype": tensor.dtype
         if raw
-        else ("float64" if tensor.dtype == "F64" else "float32"),
+        else ("float64" if decode or tensor.dtype == "F64" else "float32"),
+        "decode": decode.model_dump(mode="json") if decode else None,
         "values_sha256": first.hexdigest(),
         "elements": size,
         "finite": n,
@@ -263,7 +268,7 @@ def tensor_statistics(
         and hi - lo < 0.01 * max(abs(lo), abs(hi))
     )
     centered = _Moments()
-    for x in _scan(checkpoint, name, raw, second):
+    for x in _scan(checkpoint, name, raw, second, decode):
         values = x[np.isfinite(x)]
         if recenter and values.size:
             centered.add(values - lo)

@@ -95,6 +95,11 @@ def test_tool_suite(tmp_path, evaluation, transport):
             "hypothesis": "sensitivity",
         }
         assert (await invoke("propose_patch", **proposal))["patch"] is None
+        for precision in ("fp8", "int8", "fp16", "bf16", "fp32"):
+            trial = await invoke("propose_patch", **proposal, precision=precision)
+            assert trial["report"]["precision"] == (
+                "fp8_e4m3" if precision == "fp8" else precision
+            )
         assert not db.exists()
         patch = (await invoke("propose_patch", persist=True, **proposal))["patch"]
         assert (await invoke("verify_patch", patch=patch))["original_matches"]

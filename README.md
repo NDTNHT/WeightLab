@@ -2,7 +2,7 @@
 
 Inspect a neural network parameter down to the bytes in its SafeTensors shard, then measure how the surrounding matrix differs from a reference. WeightLab runs on CPU as a local [Model Context Protocol](https://modelcontextprotocol.io/) server. The [agent skill](skills/neural-weight-analysis/SKILL.md) explains how to choose a measurement and interpret its limits.
 
-WeightLab memory-maps checkpoint files read-only. It never imports model code. You can preview a budgeted FP32 edit without saving anything. Saving an experiment writes a recipe to SQLite and leaves the checkpoint unchanged.
+WeightLab memory-maps checkpoint files read-only. It never imports model code. You can preview a budgeted mixed-precision edit without saving anything. Saving an experiment writes a recipe to SQLite and leaves the checkpoint unchanged.
 
 ## Try the demo
 
@@ -64,7 +64,7 @@ The 24 default tools support raw storage, numerical and functional analysis, plu
 | Compare weights | matrix_stats, matrix_spectrum, compare_matrices | Slice statistics, exact thin SVD, principal angles and optional shared-input drift |
 | Intervene locally | expert_replay | Bias-free SwiGLU replay, optional donor feature, scaling and matched random control |
 | Analyze observations | activation_summary, activation_contrast, routing_summary, analyze_capture | Matched feature differences, router margins, co-selection and drift |
-| Test a change | propose_patch, verify_patch | Budgeted FP32 overlay and replay verification |
+| Test a change | propose_patch, verify_patch | Budgeted mixed-precision overlay and replay verification |
 | Retain evidence | save_evidence, search_evidence, read_record, compare_records | Searchable, checkpoint-scoped local records, including failures |
 | Scan a whole tensor | tensor_statistics | Finite counts, moments, extrema, histograms and percentiles |
 | Screen a checkpoint | compare_layers, quantization_error | Layer aggregates and worst aligned blocks |
@@ -107,7 +107,7 @@ The tool counts differing bytes and elements, including signed zero and NaN payl
 
 ### Select a decoded matrix
 
-F64 reads preserve double precision. FP32 overlays reject F64 inputs that would lose precision before the edit. For matched activation contrasts, use `groups` for correlated rows and `trials` for planned comparisons. See the [capture guide](skills/neural-weight-analysis/references/functional-analysis.md).
+F64 reads preserve double precision. For F64 inputs, choose an explicit edit precision to preserve untouched values. For matched activation contrasts, use `groups` for correlated rows and `trials` for planned comparisons. See the [capture guide](skills/neural-weight-analysis/references/functional-analysis.md).
 
 Use exact names from the inventory. Ranges are zero-based and stop before the second index. A selector can be reused across calls. For example, pass this to matrix_stats on the demo.
 
@@ -117,7 +117,42 @@ Use exact names from the inventory. Ranges are zero-based and stop before the se
 
 A Qwen4 checkpoint may have `model.language_model.layers.0.mlp.experts.gate_up_proj` shaped [256,1024,2048]. Select expert 0 and rows [0,512] or [512,1024] for its two halves. Verify the gate/up order in the implementation. The corresponding down projection may be [256,2048,512]. Separately named rank-two expert tensors take no expert argument. Distinguish MTP and backbone prefixes.
 
-The reader uses the weight map when present, otherwise all SafeTensors files in the directory. Auxiliary tensors, scales, adapters and embeddings count toward stored elements. Inferred roles are hints. Selections are limited to 4 million elements. SVD requires a short axis up to 2048 and long axis up to 65536. FP8 E4M3/E5M2 decoding multiplies by a matching `_scale_inv` block grid using configured weight_block_size. Integer storage is raw-only. GGUF and packed low-bit reconstruction are unsupported. To measure quantization error use an aligned higher precision reference with source set to reference. Compare corresponding rows under the same inputs.
+The reader uses the weight map when present, otherwise all SafeTensors files in the directory. Auxiliary tensors, scales, adapters and embeddings count toward stored elements. Inferred roles are hints. Selections are limited to 4 million elements. SVD requires a short axis up to 2048 and long axis up to 65536. FP8 E4M3/E5M2 decoding multiplies by a matching `_scale_inv` block grid using configured weight_block_size. Unpacked integer weights require an explicit decoding rule for numerical analysis. GGUF and packed low-bit reconstruction are unsupported. To measure quantization error use an aligned higher precision reference with source set to reference. Compare corresponding rows under the same inputs.
+
+### Choose input and edit precision
+
+Input decoding and edit rounding are independent. For example, pass the following to `propose_patch` to decode unsigned weights and preview an FP16 change. Replace the example name and quantization parameters with those of your model.
+
+```json
+{
+  "matrix":{"name":"layer.weight","decode":{"scale":0.025,"zero_point":128}},
+  "edit":{"operation":"row","index":1,"factor":0.98},
+  "precision":"fp16",
+  "hypothesis":"Measure row sensitivity after FP16 rounding",
+  "persist":false
+}
+```
+
+| Input | How to read it |
+|---|---|
+| FP16, BF16, FP32, FP64 | Automatic |
+| FP8 E4M3FN or E5M2 | Automatic with the configured inverse scale grid, or specify `decode` explicitly. Use scale 1 for known unscaled values. |
+| Signed and unsigned 8, 16 or 32 bit integers | Set `decode` to compute `(code - zero_point) * scale`. For plain integers use `{"scale":1}`. |
+| 64-bit integers, booleans | Raw inspection only |
+
+A scale can be a positive number or a floating tensor name. For block scales use `{"scale":"layer.scales","block_size":[128,128]}`. The grid must cover the full matrix, with a leading expert axis for stacks. Use `[1, full_column_count]` for per-row scales. The zero point is a single integer, default 0. Check the model's conventions before choosing scales.
+
+Matrix selectors accept `decode` for preview, statistics, comparisons, spectra, replay and edits. Whole-tensor `tensor_statistics` and `randomized_spectrum` take `decode` at the top level. For `quantization_error`, use separate `decode` and `reference_decode` arguments. Bulk `compare_layers` still skips integer storage.
+
+| Output precision for `propose_patch` | Rounding |
+|---|---|
+| `fp64`, `fp32`, `fp16`, `bf16` | Cast edited coordinates to the requested format |
+| `fp8`, `fp8_e4m3`, `fp8_e5m2` | Scaled E4M3FN (also `fp8`) or E5M2 |
+| `int4`, `int8`, `uint8`, `int16`, `int32` | Round to nearest with ties to even. INT4 simulates codes from -8 to 7 without packing. |
+
+Explicit precision uses FP64 arithmetic before rounding. Only coordinates whose proposed values differ are rounded. FP8 and integer edits use a single output `scale` across those coordinates, automatically fitted unless supplied. Set a top-level `zero_point` such as 128 for signed values in UINT8. Overflow fails the preview. Check `rounded_back` for edits erased by rounding and `changed` for actual changes. Budgets apply to the decoded result after rounding. Saved recipes retain the scale and encoding hash. The replayed matrix contains decoded values in FP64.
+
+Omitting precision keeps legacy FP32 behavior for automatic reads. Explicit `decode` defaults to an FP64 edit. These settings simulate weight storage precision in an overlay. They do not change inference arithmetic or write model files.
 
 ### Preview and replay a patch
 

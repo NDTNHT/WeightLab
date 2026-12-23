@@ -1,4 +1,4 @@
-"""Immutable local experiment records and deterministic FP32 overlays."""
+"""Immutable local experiment records and deterministic mixed-precision overlays."""
 
 import hashlib
 import json
@@ -9,6 +9,8 @@ from typing import Annotated, Literal
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, model_validator
+
+from .precision import Decode, Precision, round_edit
 
 Index = Annotated[int, Field(ge=0, strict=True)]
 Span = tuple[Index, Index]
@@ -24,6 +26,7 @@ class Matrix(Spec):
     rows: Span | None = None
     cols: Span | None = None
     source: Literal["base", "reference"] = "base"
+    decode: Decode | None = None
     patch: str | None = Field(None, pattern="^[a-f0-9]{64}$")
 
 
@@ -57,25 +60,34 @@ class Limits(Spec):
     changed: NonNegativeInt = 4194304
 
 
-def digest(a):
-    return hashlib.sha256(np.ascontiguousarray(a, dtype="<f4").tobytes()).hexdigest()
+def digest(a, wide=False):
+    return hashlib.sha256(
+        np.ascontiguousarray(a, dtype="<f8" if wide else "<f4").tobytes()
+    ).hexdigest()
 
 
-def transform(a, edit, limits):
+def transform(
+    a, edit, limits, precision: Precision | None = None, scale=None, zero_point=0
+):
     original = np.asarray(a)
     with np.errstate(over="ignore"):
-        x = original.astype(np.float32, copy=False)
+        x = original.astype(float if precision else np.float32, copy=False)
     if (
-        original.dtype.kind == "f"
+        precision is None
+        and original.dtype.kind == "f"
         and original.itemsize > 4
         and not np.array_equal(original, x)
     ):
         raise ValueError(
             "FP32 overlay would round the F64 source before editing. "
-            "Select only FP32-exact values or inspect without editing."
+            "Set precision explicitly to preserve untouched values."
         )
     if x.ndim != 2 or not x.size or not np.isfinite(x).all():
         raise ValueError("Require a finite nonempty matrix")
+    if precision is None and (scale is not None or zero_point):
+        raise ValueError("Specify an output precision for scaling")
+    if precision and np.abs(x).max() > 1e120:
+        raise ValueError("Magnitude exceeds supported edit range")
     y = x.copy()
     op, f, i = edit.operation, edit.factor, edit.index
     if op == "scale":
@@ -97,17 +109,31 @@ def transform(a, edit, limits):
         y += ((f - 1) * s[i]) * np.outer(u[:, i], v[i])
     if not np.isfinite(y).all():
         raise ValueError("nonfinite edit")
+    rounding = {}
+    if precision:
+        y, rounding = round_edit(x, y, precision, scale, zero_point)
+        if np.abs(y).max() > 1e120:
+            raise ValueError("Magnitude exceeds supported edit range")
     delta = y.astype(float) - x
-    norm = float(np.linalg.norm(x.astype(float)))
-    size = float(np.linalg.norm(delta))
+    if precision:
+        # Scale before taking the norm so tiny FP64 changes do not underflow.
+        def norm64(values):
+            peak = float(np.max(np.abs(values)))
+            return peak * float(np.linalg.norm(values / peak)) if peak else 0.0
+
+        norm, size = norm64(x), norm64(delta)
+    else:
+        norm = float(np.linalg.norm(x.astype(float)))
+        size = float(np.linalg.norm(delta))
     if not norm and size:
         raise ValueError("relative change undefined on a zero matrix")
     report = {
         "relative_norm": size / norm if norm else 0.0,
         "max_abs": float(np.abs(delta).max()),
         "changed": int(np.count_nonzero(delta)),
-        "before": digest(x),
-        "after": digest(y),
+        **rounding,
+        "before": digest(x, bool(precision)),
+        "after": digest(y, bool(precision)),
     }
     for key, value in limits.model_dump().items():
         if report[key] > value:
@@ -144,10 +170,11 @@ def _comparison_entry(key, kind, body, created):
         report = body["report"]
         context = {
             "target": body["target"],
-            "clean_fp32": report["before"],
+            "clean": report["before"],
             "storage": report["storage_sha256"],
         }
         entry.update(
+            precision=report.get("precision", "fp32"),
             operation=body["edit"]["operation"],
             overlay_sha256=report["after"],
             limits=body["limits"],
@@ -318,36 +345,55 @@ class Lab:
         if model is None:
             raise ValueError("start with --reference to use a reference checkpoint")
         if raw and m.patch:
-            raise ValueError("FP32 overlay has no stored representation")
+            raise ValueError("An overlay has no stored representation")
         a = model.read(
             m.name,
             expert=m.expert,
             rows=list(m.rows) if m.rows else None,
             cols=list(m.cols) if m.cols else None,
             raw=raw,
+            decode=m.decode,
         )
         if not m.patch:
             return a
         kind, body = self.record(m.patch)
-        if (
-            kind != "patch"
-            or m.model_dump(mode="json", exclude={"patch"}) != body["target"]
+        if kind != "patch" or m.model_copy(update={"patch": None}) != Matrix(
+            **body["target"]
         ):
             raise ValueError("patch must match the exact tensor and slice")
         if (
-            digest(a) != body["report"]["before"]
+            digest(a, "precision" in body) != body["report"]["before"]
             or self.storage_digest(m) != body["report"]["storage_sha256"]
         ):
             raise ValueError("source matrix changed")
-        y, report = transform(a, Edit(**body["edit"]), Limits(**body["limits"]))
-        if report["after"] != body["report"]["after"]:
+        y, report = transform(
+            a,
+            Edit(**body["edit"]),
+            Limits(**body["limits"]),
+            **body.get("precision", {}),
+        )
+        if report["after"] != body["report"]["after"] or report.get(
+            "code_sha256"
+        ) != body["report"].get("code_sha256"):
             raise ValueError("overlay reproducibility check failed")
         return y
 
-    def propose(self, m, edit, hypothesis, limits, persist):
+    def propose(
+        self,
+        m,
+        edit,
+        hypothesis,
+        limits,
+        persist,
+        precision=None,
+        scale=None,
+        zero_point=0,
+    ):
         if m.patch or m.source != "base":
             raise ValueError("choose a clean base matrix")
-        _, report = transform(self.read(m), edit, limits)
+        if precision is None and m.decode:
+            precision = "fp64"
+        _, report = transform(self.read(m), edit, limits, precision, scale, zero_point)
         report["storage_sha256"] = self.storage_digest(m)
         body = {
             "target": m.model_dump(mode="json", exclude={"patch"}),
@@ -356,9 +402,13 @@ class Lab:
             "limits": limits.model_dump(),
             "report": report,
         }
+        if precision:
+            body["precision"] = {
+                key: report[key] for key in ("precision", "scale", "zero_point")
+            }
         return {
             "report": report,
             "patch": self.save("patch", body) if persist else None,
             "target": body["target"],
-            "precision": "FP32 overlay",
+            "precision": report.get("precision", "fp32").upper() + " overlay",
         }

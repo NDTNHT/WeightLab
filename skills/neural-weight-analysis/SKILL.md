@@ -1,6 +1,6 @@
 ---
 name: neural-weight-analysis
-description: Use WeightLab MCP to inspect SafeTensors weights and raw bytes, compare checkpoint layers or FP8 quantization, analyze matrix spectra, activations and MoE routing, replay SwiGLU experts, or preview and verify local weight edits.
+description: Use WeightLab MCP to inspect SafeTensors weights and raw bytes, compare checkpoint layers or FP8 and integer quantization, analyze matrix spectra, activations and MoE routing, replay SwiGLU experts, or preview and verify local weight edits.
 ---
 
 # Raw neural weight analysis
@@ -34,6 +34,6 @@ Read the linked guide for the task at hand. Examples show complete tool argument
 
 ## Report the result
 
-Give the measurement, its scope and the uncertainty that could change the conclusion. Identify the checkpoint, selector, representation, precision and method needed to reproduce it. Distinguish stored bytes, decoded values and FP32 overlays. Say which pages or slices were examined and disclose excluded data and approximations. Weight differences alone cannot establish model quality.
+Give the measurement, its scope and the uncertainty that could change the conclusion. Identify the checkpoint, selector, representation, precision and method needed to reproduce it. Distinguish stored bytes, decoded values and mixed-precision overlays. Say which pages or slices were examined and disclose excluded data and approximations. Weight differences alone cannot establish model quality.
 
 If a required tool, reference or observation is unavailable, state which conclusion remains open. Report any independent measurements that still answer part of the question. Keep benchmark evaluation optional and tied to an explicit downstream objective.

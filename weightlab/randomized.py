@@ -12,7 +12,9 @@ _TILE = 1024
 _MAX_SKETCH_ELEMENTS = 4_000_000
 
 
-def _product(checkpoint, name, expert, shape, basis, *, transpose, measure=False):
+def _product(
+    checkpoint, name, expert, shape, basis, *, transpose, measure=False, decode=None
+):
     rows, cols = shape
     result = np.zeros((cols if transpose else rows, basis.shape[1]))
     norm = 0.0
@@ -21,7 +23,11 @@ def _product(checkpoint, name, expert, shape, basis, *, transpose, measure=False
         for j in range(0, cols, _TILE):
             end_j = min(j + _TILE, cols)
             tile = checkpoint.read(
-                name, expert=expert, rows=[i, end_i], cols=[j, end_j]
+                name,
+                **({"decode": decode} if decode else {}),
+                expert=expert,
+                rows=[i, end_i],
+                cols=[j, end_j],
             )
             tile = _finite(np.asarray(tile, dtype=np.float64))
             if measure:
@@ -43,6 +49,7 @@ def randomized_spectrum(
     seed: int = 0,
     oversampling: int = 8,
     iterations: int = 2,
+    decode=None,
 ):
     """Estimate leading values with a Gaussian range finder and stabilized power steps."""
     for label, value, lo, hi in (
@@ -72,7 +79,14 @@ def randomized_spectrum(
 
     def multiply(basis, transpose=False, measure=False):
         return _product(
-            checkpoint, name, expert, shape, basis, transpose=transpose, measure=measure
+            checkpoint,
+            name,
+            expert,
+            shape,
+            basis,
+            transpose=transpose,
+            measure=measure,
+            decode=decode,
         )
 
     rng = np.random.Generator(np.random.PCG64(seed))
@@ -109,7 +123,8 @@ def randomized_spectrum(
         "expert": expert,
         "shape": list(shape),
         "stored_dtype": tensor.dtype,
-        "decoded_dtype": "float64" if tensor.dtype == "F64" else "float32",
+        "decoded_dtype": "float64" if decode or tensor.dtype == "F64" else "float32",
+        "decode": decode.model_dump(mode="json") if decode else None,
         "computation_dtype": "float64",
         "method": "randomized_svd",
         "approximate": True,

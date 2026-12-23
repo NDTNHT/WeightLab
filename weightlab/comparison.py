@@ -64,7 +64,7 @@ class _Totals:
         return _metrics(self.count, self.error_sq, self.reference_sq, self.maximum)
 
 
-def _read(cp, name, bounds):
+def _read(cp, name, bounds, decode=None):
     if len(bounds) > 3:
         # Unscaled floating arrays of arbitrary rank have no expert semantics.
         dtype = cp.tensors[name].dtype
@@ -80,6 +80,7 @@ def _read(cp, name, bounds):
     return cp.read(
         name,
         expert=expert,
+        **({"decode": decode} if decode else {}),
         rows=bounds[0] if bounds else None,
         cols=bounds[1] if len(bounds) == 2 else None,
     )
@@ -231,6 +232,8 @@ def quantization_error(
     expert: int | None = None,
     block_size: list[int] | None = None,
     top: int = 10,
+    decode=None,
+    reference_decode=None,
 ):
     """Rank non-overlapping decoded blocks by RMSE, including partial edges."""
     if reference is None:
@@ -272,8 +275,8 @@ def quantization_error(
                 [i, min(i + tile_height, n)],
                 [j, min(j + tile_width, m)],
             ]
-            x = _checked(_read(base, name, bounds))
-            y = _checked(_read(reference, other, bounds))
+            x = _checked(_read(base, name, bounds, decode))
+            y = _checked(_read(reference, other, bounds, reference_decode))
             delta = np.abs(x - y)
             rows = np.arange(0, x.shape[0], h)
             cols = np.arange(0, x.shape[1], w)
@@ -317,6 +320,10 @@ def quantization_error(
         "expert": expert,
         "shape": list(a.shape),
         "base_dtype": a.dtype,
+        "decode": decode.model_dump(mode="json") if decode else None,
+        "reference_decode": reference_decode.model_dump(mode="json")
+        if reference_decode
+        else None,
         "reference_dtype": b.dtype,
         "representation": "decoded, float64 accumulation",
         "block_size": grid,

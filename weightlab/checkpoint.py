@@ -13,6 +13,8 @@ from pathlib import Path
 import ml_dtypes
 import numpy as np
 
+from .precision import Decode, decode_matrix
+
 MAX_ELEMENTS = 4_000_000
 MAX_HEADER = 32 << 20
 _DTYPES = {
@@ -375,6 +377,7 @@ class Checkpoint:
         rows: list[int] | None = None,
         cols: list[int] | None = None,
         raw: bool = False,
+        decode: Decode | None = None,
     ) -> np.ndarray:
         """Select a scalar, vector or matrix, optionally within an expert stack."""
         t = self.tensors.get(name)
@@ -392,8 +395,14 @@ class Checkpoint:
             raise ValueError("Bounds supplied for an absent dimension")
         spans = tuple(_selection(b, n) for b, n in zip((rows, cols), shape))
         _check_size(spans)
+        if decode is not None and not raw:
+            return decode_matrix(
+                self, name, self._slice(t, prefix + spans), decode, expert, rows, cols
+            )
         if not raw and t.dtype.startswith(("I", "U", "BOOL")):
-            raise ValueError("Integer/boolean storage requires raw=True")
+            raise ValueError(
+                "Use decode for unpacked integer weights or raw=True for stored codes"
+            )
         values = self._slice(t, prefix + spans)
         if raw:
             return values

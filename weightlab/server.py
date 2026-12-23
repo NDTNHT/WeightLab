@@ -13,6 +13,7 @@ from pydantic import Field
 from . import behavior, comparison, mathops, randomized, streaming
 from .checkpoint import Checkpoint
 from .experiments import Edit, Lab, Limits, Matrix, digest
+from .precision import Decode, Positive, Precision
 from .storage import Region, Selection, compare_storage
 
 Batch = list[list[float]] | Matrix
@@ -23,23 +24,31 @@ SAVE = ToolAnnotations(
 )
 
 
-def _provenance(checkpoint, selector, values, *, raw=False):
+def _provenance(checkpoint, selector, values, *, raw=False, lab=None):
     tensor = checkpoint.tensors[selector.name]
     result = {
         "checkpoint": checkpoint.identity,
         "selector": selector.model_dump(mode="json", exclude_none=True),
         "file": tensor.file,
         "stored_dtype": tensor.dtype,
-        "representation": "stored"
-        if raw
-        else ("FP32 overlay" if selector.patch else "decoded"),
+        "representation": "stored" if raw else "decoded",
         "values_sha256": hashlib.sha256(
             np.ascontiguousarray(values).view(np.uint8)
         ).hexdigest(),
     }
     if not raw:
+        if selector.patch:
+            report = lab.record(selector.patch)[1]["report"]
+            result["representation"] = (
+                report.get("precision", "fp32").upper() + " overlay"
+            )
+            result["encoding"] = {
+                k: report[k]
+                for k in ("precision", "scale", "zero_point")
+                if k in report
+            }
         result["decoded_dtype"] = str(values.dtype)
-        if tensor.dtype in {"F8_E4M3", "F8_E5M2"}:
+        if selector.decode is None and tensor.dtype in {"F8_E4M3", "F8_E5M2"}:
             result.update(
                 scale=selector.name + "_scale_inv", weight_block_size=checkpoint.block
             )
@@ -72,16 +81,20 @@ def build(lab: Lab, captures=None, *, evaluation=False):
             return captures.read(
                 value.name,
                 expert=value.expert,
+                decode=value.decode,
                 rows=list(value.rows) if value.rows else None,
                 cols=list(value.cols) if value.cols else None,
             )
         return value
 
+    def provenance(cp, m, a, **kwargs):
+        return _provenance(cp, m, a, lab=lab, **kwargs)
+
     def measure(matrix, operation, **options):
         values = lab.read(matrix)
         return {
             **operation(values, **options),
-            **_provenance(model(matrix.source), matrix, values),
+            **provenance(model(matrix.source), matrix, values),
             "computation_dtype": "float64",
         }
 
@@ -97,12 +110,13 @@ def build(lab: Lab, captures=None, *, evaluation=False):
         bins: int = 32,
         percentiles: list[float] | None = None,
         raw: bool = False,
+        decode: Decode | None = None,
     ) -> dict[str, object]:
         """Stream a whole tensor, including large tensors. Return moments, histogram and percentiles. Use raw for unscaled storage."""
         cp = model(source)
         return {
             **streaming.tensor_statistics(
-                cp, name, bins=bins, percentiles=percentiles, raw=raw
+                cp, name, bins=bins, percentiles=percentiles, raw=raw, decode=decode
             ),
             "checkpoint": cp.identity,
             "source": source,
@@ -134,6 +148,8 @@ def build(lab: Lab, captures=None, *, evaluation=False):
         expert: int | None = None,
         block_size: list[int] | None = None,
         top: int = 10,
+        decode: Decode | None = None,
+        reference_decode: Decode | None = None,
     ) -> dict[str, object]:
         """Measure decoded base error per block against an aligned --reference matrix. Check that quantization is the only change before attributing drift."""
         ref = model("reference")
@@ -146,6 +162,8 @@ def build(lab: Lab, captures=None, *, evaluation=False):
                 expert=expert,
                 block_size=block_size,
                 top=top,
+                decode=decode,
+                reference_decode=reference_decode,
             ),
             "base_identity": lab.identity,
             "reference_identity": ref.identity,
@@ -160,6 +178,7 @@ def build(lab: Lab, captures=None, *, evaluation=False):
         seed: int = 0,
         oversampling: int = 8,
         iterations: int = 2,
+        decode: Decode | None = None,
     ) -> dict[str, object]:
         """Estimate leading singular values of a whole matrix by seeded streaming randomized SVD. Does not determine full rank."""
         cp = model(source)
@@ -172,6 +191,7 @@ def build(lab: Lab, captures=None, *, evaluation=False):
                 seed=seed,
                 oversampling=oversampling,
                 iterations=iterations,
+                decode=decode,
             ),
             "checkpoint": cp.identity,
             "source": source,
@@ -228,7 +248,7 @@ def build(lab: Lab, captures=None, *, evaluation=False):
         a = lab.read(matrix, raw)
         v = a.reshape(-1)[:count]
         return {
-            **_provenance(model(matrix.source), matrix, a, raw=raw),
+            **provenance(model(matrix.source), matrix, a, raw=raw),
             "shape": list(a.shape),
             "dtype": str(a.dtype),
             "raw": raw,
@@ -263,8 +283,8 @@ def build(lab: Lab, captures=None, *, evaluation=False):
         return {
             **mathops.compare(a, b, k, batch(inputs)),
             "alignment": comparison.alignment_diagnostics(a, b),
-            "reference": _provenance(model(reference.source), reference, a),
-            "candidate": _provenance(model(candidate.source), candidate, b),
+            "reference": provenance(model(reference.source), reference, a),
+            "candidate": provenance(model(candidate.source), candidate, b),
             "computation_dtype": "float64",
         }
 
@@ -290,7 +310,7 @@ def build(lab: Lab, captures=None, *, evaluation=False):
                 other_inputs=batch(other_inputs),
             ),
             "matrices": {
-                key: _provenance(model(m.source), m, weights[key])
+                key: provenance(model(m.source), m, weights[key])
                 for key, m in selectors.items()
             },
             "computation_dtype": "float64",
@@ -321,9 +341,9 @@ def build(lab: Lab, captures=None, *, evaluation=False):
         else:
             report = behavior.activation_summary(a, reference=b)
         report["capture_checkpoint"] = captures.identity
-        report["observed"] = _provenance(captures, observed, x)
+        report["observed"] = provenance(captures, observed, x)
         if reference is not None:
-            report["reference"] = _provenance(captures, reference, y)
+            report["reference"] = provenance(captures, reference, y)
         report["computation_dtype"] = "float64"
         return report
 
@@ -334,13 +354,25 @@ def build(lab: Lab, captures=None, *, evaluation=False):
         hypothesis: Annotated[str, Field(min_length=1, max_length=2048)],
         limits: Limits | None = None,
         persist: bool = False,
+        precision: Precision | None = None,
+        scale: Positive | None = None,
+        zero_point: Annotated[int, Field(strict=True)] = 0,
     ) -> dict[str, object]:
-        """Preview an FP32 overlay. Preview returns patch=null and writes nothing. Only persist on request. Use index for row/column/singular, index and column for weight, left and right for rank_one. Indices are slice-relative."""
-        return lab.propose(matrix, edit, hypothesis, limits or Limits(), persist)
+        """Preview an overlay. Explicit precision rounds only edited coordinates. FP8 and integer scale defaults to automatic. Use matrix.decode for integer input scales. Preview returns patch=null and writes nothing. Only persist on request. Use index for row/column/singular, index and column for weight, left and right for rank_one. Indices are slice-relative."""
+        return lab.propose(
+            matrix,
+            edit,
+            hypothesis,
+            limits or Limits(),
+            persist,
+            precision,
+            scale,
+            zero_point,
+        )
 
     @server.tool(annotations=READ)
     def verify_patch(patch: str) -> dict[str, object]:
-        """Replay a saved recipe, check FP32 digests and return the clean selector. Omit patch to restore."""
+        """Replay a saved recipe, check precision and value digests and return the clean selector. Omit patch to restore."""
         kind, body = lab.record(patch)
         if kind != "patch":
             raise ValueError("expected patch ID")
@@ -349,10 +381,13 @@ def build(lab: Lab, captures=None, *, evaluation=False):
         clean = lab.read(base)
         return {
             "clean": body["target"],
+            "precision": body["report"].get("precision", "fp32"),
             "storage_matches": lab.storage_digest(base)
             == body["report"]["storage_sha256"],
-            "original_matches": digest(clean) == body["report"]["before"],
-            "overlay_matches": digest(candidate) == body["report"]["after"],
+            "original_matches": digest(clean, "precision" in body)
+            == body["report"]["before"],
+            "overlay_matches": digest(candidate, "precision" in body)
+            == body["report"]["after"],
         }
 
     @server.tool(annotations=SAVE)
