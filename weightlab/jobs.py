@@ -21,8 +21,9 @@ KINDS = {
     "contextual": "Phase 5: fixed CUDA pilot with paired edits and router captures",
     "confirm": "Phase 6: CUDA sweep and held-out confirmation (long running)",
     "reliability": "Phase 7: CUDA rotations, calibration, direct answers and layer interventions",
+    "block_replay": "Swift GPU: temporarily edit one text decoder block. Replay all later blocks and compare A-D scores. Use a relative parameter name or operation=residual.",
 }
-GPU = {"contextual", "confirm", "reliability"}
+GPU = {"contextual", "confirm", "reliability", "block_replay"}
 LIMIT = 32
 
 
@@ -92,6 +93,11 @@ class Jobs:
         kinds = {}
         for k, description in KINDS.items():
             enabled = k not in GPU or self.gpu
+            if k == "block_replay":
+                from .block_replay import replay_catalog
+
+                kinds[k] = replay_catalog(self.cp, enabled, description)
+                continue
             defaults = parse_options({"kind": k}, allow_gpu=True) if enabled else {}
             kinds[k] = {
                 "description": description,
@@ -126,6 +132,10 @@ class Jobs:
                 raise ValueError("Only functional replay accepts captures")
             options = {"count": 32, "start": 0, **options}
         settings = parse_options({"kind": kind, **options}, allow_gpu=self.gpu)
+        if kind == "block_replay":
+            from .block_replay import ReplayPlan
+
+            ReplayPlan.model_validate(options).preflight(self.cp)
         with self.lock:
             if self.closed or self.active:
                 raise ValueError("Server closed or experiment already running")
@@ -261,7 +271,13 @@ class Jobs:
         )
         def job_start(
             kind: Literal[
-                "router", "scan", "functional", "contextual", "confirm", "reliability"
+                "router",
+                "scan",
+                "functional",
+                "contextual",
+                "confirm",
+                "reliability",
+                "block_replay",
             ],
             options: dict | None = None,
             capture_job_id: str | None = None,

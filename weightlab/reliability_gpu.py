@@ -86,7 +86,7 @@ def evaluate(root, output):
     at = torch.arange(N), ends[:N]
     branches = {}
     lens = []
-    for i in range(40):
+    for i in range(c.num_hidden_layers):
         layer = shards.layer(c, i)
         old = states[0]
         for j in range(len(states)):

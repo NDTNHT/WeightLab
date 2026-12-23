@@ -1,5 +1,7 @@
 # WeightLab
 
+[![CI and release](https://github.com/NDTNHT/WeightLab/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/NDTNHT/WeightLab/actions/workflows/ci.yml)
+
 WeightLab gives AI agents a way to inspect raw [SafeTensors](https://huggingface.co/docs/safetensors/) weights, compare checkpoints and preview edits. It runs locally on CPU as a [Model Context Protocol](https://modelcontextprotocol.io/) (MCP) server. The companion [agent skill](skills/neural-weight-analysis/SKILL.md) explains how to choose a measurement and interpret the result.
 
 You can trace a single parameter to its bytes on disk, find the blocks with the largest quantization error, or ask how a change to one expert affects its output on supplied inputs. **Checkpoint files stay read-only.** A saved edit is a recipe that WeightLab can replay against the original weights.
@@ -227,10 +229,24 @@ WeightLab is distributed under the [MIT License](LICENSE).
 
 Add `--jobs-dir /private/weightlab-jobs` to the existing stdio server command. Use a trusted, private directory outside the model, reference and captures. Jobs are off by default. Add `--gpu-jobs` only on the reviewed Swift snapshot and with its trusted local CUDA dependencies installed. These switches are independent of `--evaluation`. Neither a worker command nor a filesystem path is a tool argument.
 
-1. Call `job_catalog` for available kinds and defaults. CPU: `router`, `scan`, `functional`. GPU: `contextual`, `confirm`, `reliability`. Confirm resource-intensive runs with the user first.
+1. Call `job_catalog` for available kinds and defaults. CPU: `router`, `scan`, `functional`. GPU: `contextual`, `confirm`, `reliability`, `block_replay`. Confirm resource-intensive runs with the user first.
 2. Example `job_start` arguments: `{"kind":"router","options":{"layer":13,"expert":27,"count":32}}`. Keep the MCP connection open. Poll `job_status` with the returned `job_id`. A completed job includes a compact summary, output directory and relative artifact names. Use `job_list` to find the last 32 jobs in this server session. Full local reports and sensitive captures are not sent over MCP.
 3. To reuse a contextual run, call `job_start` with `{"kind":"functional","capture_job_id":"<completed contextual job ID>"}`. This uses its 32 final-token inputs. Pass only supported numeric settings in options; omit kind there.
 4. `job_cancel` takes the job ID. Only one job can run per server process. Normal shutdown cancels the active worker. Session history is in memory; output files persist. Ignore partial files from failed or cancelled attempts. Long studies can occupy the GPU for tens of minutes.
+
+### Replay a decoder block
+
+Call `job_catalog` first. The `block_replay` entry reports availability, the model's `decoder_blocks`, the inclusive zero-based `block_range` and its option schema. WeightLab checks the text configuration against the decoder tensors, excluding vision and auxiliary prediction heads. It refuses inconsistent or gapped layouts. Depth detection is independent of the forward adapter: this GPU job uses the reviewed Swift checkpoint, its tokenizer and the fixed pilot questions, not arbitrary model code.
+
+Example `job_start` arguments for Swift:
+
+```json
+{"kind":"block_replay","options":{"block":13,"tensor":"mlp.gate.weight","bounds":[[27,28],[0,2048]],"operation":"scale","value":0.9}}
+```
+
+Select a resident BF16 parameter relative to the block. Use `scale`, `add` or `set` and optional half-open bounds per axis, up to 8,388,608 elements. Sharded lookup tables are excluded. Alternatively use `{"block":0,"operation":"residual","value":0,"scope":"last"}` to bypass the first block's update at the final real token. The default scope is all real tokens; residual value 1 is the identity control. Values must be finite and between -4 and 4. Set `count` to the first 1–32 prompts (default 32).
+
+The worker runs the shared prefix once, branches at the selected block, restores any parameter edit in memory, then runs every remaining block independently for both branches. Poll `job_status` for paired A–D results; `report.json` includes per-block changes and logits. Checkpoint files are never rewritten.
 
 ## Swift reliability
 

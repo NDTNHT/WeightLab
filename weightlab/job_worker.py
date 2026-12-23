@@ -54,6 +54,15 @@ def parse_options(options: dict, allow_gpu: bool) -> dict:
     if not isinstance(options, dict) or not isinstance(options.get("kind"), str):
         raise ValueError("Expected job options with a kind")  # noqa: TRY004
     kind = options["kind"]
+    if kind == "block_replay":
+        if allow_gpu is not True:
+            raise ValueError("GPU jobs disabled")
+        from .block_replay import ReplayPlan
+
+        plan = ReplayPlan.model_validate(
+            {k: v for k, v in options.items() if k != "kind"}
+        )
+        return {"kind": kind, **plan.model_dump(exclude_none=True)}
     if kind in ("contextual", "confirm", "reliability"):
         if allow_gpu is not True:
             raise ValueError("GPU jobs are disabled")
@@ -200,6 +209,10 @@ def _run(root, output, captures, kind, **settings):
                 for row in report["layers"]
             ],
         }
+    if kind == "block_replay":
+        from .block_replay import evaluate
+
+        return evaluate(root, output, **settings)
     return _gpu(kind, root, output)
 
 
