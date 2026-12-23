@@ -72,7 +72,7 @@ def routing_top_k(cp, override=None):
         type(k) is not int or not 1 <= k < MAX_EXPERTS or k != values[0] for k in values
     ):
         raise ValueError(
-            "Missing, conflicting or invalid routing top_k in text config. For router replay specify top_k explicitly."
+            "Missing, conflicting or invalid routing top_k in text config. Specify top_k explicitly."
         )
     return values[0]
 
@@ -109,6 +109,16 @@ def _projection_names(cp, base, index):
             layouts.append(
                 (index, (prefix + "gate_up_proj" + ext, prefix + "down_proj" + ext))
             )
+        if prefix + "gate_proj" + ext in cp.tensors:
+            layouts.append(
+                (
+                    index,
+                    tuple(
+                        prefix + key + ext
+                        for key in ("gate_proj", "up_proj", "down_proj")
+                    ),
+                )
+            )
     for keys in (("gate_proj", "up_proj", "down_proj"), ("w1", "w3", "w2")):
         names = tuple(f"{prefix}{index}.{key}.weight" for key in keys)
         if names[0] in cp.tensors:
@@ -125,9 +135,9 @@ def projection_chunks(cp, base, index, *, batch_size=1):
     step = MAX_ELEMENTS // max(d, batch_size)
     for lo in range(0, h, step):
         hi = min(lo + step, h)
-        if expert is None:
-            gate = cp.read(names[0], rows=[lo, hi])
-            up = cp.read(names[1], rows=[lo, hi])
+        if len(names) == 3:
+            gate = cp.read(names[0], expert=expert, rows=[lo, hi])
+            up = cp.read(names[1], expert=expert, rows=[lo, hi])
         elif step >= h and 2 * h * d <= MAX_ELEMENTS:
             gate, up = np.split(cp.read(names[0], expert=expert), 2)
         else:
@@ -162,10 +172,10 @@ def normalized_routing(cp):
     return value
 
 
-def layout(cp):
+def layout(cp, top_k=None):
     cfg = cp.config.get("text_config", cp.config)
     depth = decoder_depth(cp.config, cp.tensors)
-    k = routing_top_k(cp)
+    k = routing_top_k(cp, top_k)
     (embedding, prefix), layers = _routers(cp)
     if (
         cfg.get("scoring_func", "softmax") != "softmax"
@@ -231,22 +241,23 @@ def layout(cp):
                 name.removesuffix(".weight") + ".bias" in cp.tensors for name in names
             ):
                 raise ValueError("Mixed or biased expert projections")
-            if expert is not None:
+            if expert is not None and len(names) == 2:
                 check(names[0], (n, 2 * h, d))
                 check(names[1], (n, d, h))
             else:
-                check(names[0], (h, d))
-                check(names[1], (h, d))
-                check(names[2], (d, h))
+                axes = () if expert is None else (n,)
+                check(names[0], (*axes, h, d))
+                check(names[1], (*axes, h, d))
+                check(names[2], (*axes, d, h))
     return depth, n, k, vocab
 
 
-def scan(root, output, *, count=None, start=0, factor=0.9):
+def scan(root, output, *, factor, count=None, start=0, top_k=None):
     output = output.resolve()
     if output.exists() or output.is_relative_to(root.resolve()):
         raise ValueError("Use a new output directory outside the checkpoint")
     cp = Checkpoint(root)
-    depth, _, k, vocab = layout(cp)
+    depth, _, k, vocab = layout(cp, top_k)
     layers = router_layers(cp)
     if count is None and type(start) is int:
         count = scan_count(vocab - start)
@@ -256,6 +267,7 @@ def scan(root, output, *, count=None, start=0, factor=0.9):
         and type(count) is int
         and 1 <= count <= MAX_PROBE_ROWS
         and 0 <= start <= vocab - 2 * count
+        and type(factor) in (int, float)
         and 0 <= factor < 1
     ):
         raise ValueError("Invalid probe window or scaling factor")
@@ -351,7 +363,8 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--start", type=int, default=0)
     parser.add_argument("--count", type=int)
-    parser.add_argument("--factor", type=float, default=0.9)
+    parser.add_argument("--factor", type=float, required=True)
+    parser.add_argument("--top-k", type=int)
     result = scan(**vars(parser.parse_args()))
     print("Expert positions:", result["positions"])
 

@@ -5,21 +5,21 @@ Use `checkpoint_summary` to establish the quantization method and block dimensio
 For an example with 128 × 128 blocks, row 129, column 5 maps to scale row 1, column 0. Issue these two `inspect_region` calls separately.
 
 ```json
-{"region":{"name":"proj.weight","bounds":[[129,130],[5,6]]}}
+{"target_path":"/data/base","region":{"name":"proj.weight","bounds":[[129,130],[5,6]]}}
 ```
 
 ```json
-{"region":{"name":"proj.weight_scale_inv","bounds":[[1,2],[0,1]]}}
+{"target_path":"/data/base","region":{"name":"proj.weight_scale_inv","bounds":[[1,2],[0,1]]}}
 ```
 
-For the decoded result call `tensor_preview` with `{"matrix":{"name":"proj.weight","rows":[129,130],"cols":[5,6]},"raw":false}`. Inspect block edges and any zero or anomalous scales. Equal payload bytes can decode differently when scales change.
+For the decoded result call `tensor_preview` with `{"target_path":"/data/base","matrix":{"name":"proj.weight","rows":[129,130],"cols":[5,6]},"raw":false}`. Inspect block edges and any zero or anomalous scales. Equal payload bytes can decode differently when scales change.
 
 ## Localize error
 
-Use `quantization_error` with a quantized base and a verified higher-precision source configured via `--reference`.
+Use `quantization_error` with a quantized `target_path` and a verified higher-precision `reference_path`.
 
 ```json
-{"name":"model.layers.0.mlp.experts.gate_proj.weight","reference_name":"model.layers.0.mlp.experts.gate_proj.weight","expert":0,"top":10}
+{"target_path":"/data/base","reference_path":"/data/original","name":"model.layers.0.mlp.experts.gate_proj.weight","reference_name":"model.layers.0.mlp.experts.gate_proj.weight","expert":0,"top":10}
 ```
 
 Omit `expert` for a rank-two tensor. Prefer the configured block dimensions. If specifying `block_size`, state the grid used for analysis and distinguish it from the actual encoding grid. Check whether the two checkpoints share the same pre-quantization weights. Fine-tuning, adapter merges, permutations and different source revisions can all contribute to the observed error.

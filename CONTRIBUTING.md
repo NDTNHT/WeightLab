@@ -10,7 +10,7 @@ uv run --locked pytest -q -rs
 uv build
 ```
 
-The suite creates synthetic checkpoints and temporary databases. It exercises all tools through FastMCP and a real stdio subprocess. If your environment blocks local socket creation, use `uv run --locked pytest -k "not stdio"` for partial coverage. Run the full suite before release. The optional hook tests require PyTorch. CI runs both observation and causal intervention tests on Linux with a CPU build. To reproduce in a disposable development environment after syncing, run:
+The suite creates synthetic checkpoints and temporary databases. It exercises FastMCP in process and over stdio. For new tools, verify discovery before opening any checkpoint. Test consecutive calls on unrelated targets, including a single SafeTensors file with no model configuration. An unsupported execution request should explain its missing requirements and leave the same tools available for the next call. If your environment blocks local socket creation, use `uv run --locked pytest -k "not stdio"` for partial coverage. Run the full suite before release. The optional hook tests require PyTorch. CI runs both observation and causal intervention tests on Linux with a CPU build. To reproduce in a disposable development environment after syncing, run:
 
 ```sh
 uv pip install torch==2.10.0+cpu --index-url https://download.pytorch.org/whl/cpu

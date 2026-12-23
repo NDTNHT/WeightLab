@@ -129,20 +129,18 @@ def export(lab, manifest_id, outcome_id=None):
     }
 
 
-def register(server, lab, read, save):
-    @server.tool(annotations=save)
-    def save_manifest(manifest: Manifest) -> dict[str, object]:
-        """Persist a versioned paired evaluation plan with unique item IDs and a saved patch or external intervention."""
-        return create(lab, manifest)
+def save_manifest(lab, manifest: Manifest) -> dict[str, object]:
+    """Persist a versioned paired evaluation plan with unique item IDs and a saved patch or external intervention."""
+    return create(lab, manifest)
 
-    @server.tool(annotations=save)
-    def save_outcomes(manifest_id: ID, grades: Grades) -> dict[str, object]:
-        """Persist strict baseline/edited booleans keyed by every planned item ID. Computes paired statistics."""
-        return record(lab, manifest_id, grades)
 
-    @server.tool(annotations=read)
-    def export_experiment(
-        manifest_id: ID, outcome_id: ID | None = None
-    ) -> dict[str, object]:
-        """Return a verified JSON plan, patch recipe and optional matched outcome record. Does not write a file."""
-        return export(lab, manifest_id, outcome_id)
+def save_outcomes(lab, manifest_id: ID, grades: Grades) -> dict[str, object]:
+    """Persist strict baseline/edited booleans keyed by every planned item ID. Computes paired statistics."""
+    return record(lab, manifest_id, grades)
+
+
+def export_experiment(
+    lab, manifest_id: ID, outcome_id: ID | None = None
+) -> dict[str, object]:
+    """Return a verified JSON plan, patch recipe and optional matched outcome record. Does not write a file."""
+    return export(lab, manifest_id, outcome_id)

@@ -11,31 +11,29 @@ from weightlab.expert_scan import EMBED, PREFIX
 from weightlab.job_worker import main, parse_options
 
 
-def test_defaults():
-    assert parse_options({"kind": "router"}, False) == {
-        "kind": "router",
-        "layer": None,
-        "expert": 0,
-        "start": 0,
-        "count": None,
+def interventions(kind):
+    if kind == "scan":
+        return {"kind": kind, "factor": 0.9}
+    return {
+        "kind": kind,
         "factor": 0.9,
-        "seed": 42,
-        "controls": None,
-        "top_k": None,
+        "expert": 0,
+        **({"layers": [0]} if kind == "functional" else {"layer": 0}),
     }
-    for kind in ("scan", "functional"):
-        settings = parse_options({"kind": kind}, False)
-        assert parse_options(settings, False) == settings
-        assert settings["count"] is None
 
 
-@pytest.mark.parametrize("kind", ["contextual", "confirm", "reliability"])
-def test_gpu_gate(kind):
-    with pytest.raises(ValueError, match="GPU"):
-        parse_options({"kind": kind}, False)
-    with pytest.raises(ValueError):
-        parse_options({"kind": kind, "count": 4}, True)
-    assert parse_options({"kind": kind}, True) == {"kind": kind}
+@pytest.mark.parametrize(
+    "kind", ["router", "functional", "scan", "contextual", "confirm", "reliability"]
+)
+def test_explicit_intervention(kind):
+    settings = interventions(kind)
+    parsed = parse_options(settings)
+    assert parse_options(parsed) == parsed
+    for key in settings.keys() - {"kind"}:
+        if key == "expert" and kind not in {"functional", "router"}:
+            continue
+        with pytest.raises(ValueError):
+            parse_options({k: v for k, v in settings.items() if k != key})
 
 
 @pytest.mark.parametrize(
@@ -54,7 +52,7 @@ def test_gpu_gate(kind):
         {"kind": "router", "expert": 1024},
         {"kind": "router", "router": "other"},
         {"kind": "router", "factor": False},
-        {"kind": "scan", "count": 257},
+        {**interventions("scan"), "count": 257},
         {"kind": "scan", "start": "1"},
         {"kind": "scan", "factor": float("nan")},
         {"kind": "scan", "factor": 1},
@@ -69,7 +67,12 @@ def test_gpu_gate(kind):
 )
 def test_invalid_options(options):
     with pytest.raises(ValueError):
-        parse_options(options, True)
+        parse_options(
+            {**interventions(options["kind"]), **options}
+            if isinstance(options, dict)
+            and options.get("kind") in ("router", "scan", "functional")
+            else options
+        )
 
 
 @pytest.fixture
@@ -111,7 +114,7 @@ def _result(stdout):
 
 def test_router_process(root, tmp_path):
     output = tmp_path / "run"
-    options = {"kind": "router", "count": 4, "start": 1, "controls": 2}
+    options = {**interventions("router"), "count": 4, "start": 1, "controls": 2}
     identity = Checkpoint(root).identity
     run = subprocess.run(
         [
@@ -149,7 +152,7 @@ def test_scan(root, tmp_path, capsys):
             root,
             tmp_path / "scan",
             Checkpoint(root).identity,
-            json.dumps({"kind": "scan", "count": 5}),
+            json.dumps({**interventions("scan"), "count": 5}),
         ]
     )
     result = _result(capsys.readouterr().out)
@@ -160,7 +163,7 @@ def test_scan(root, tmp_path, capsys):
 @pytest.mark.parametrize("supplied", [False, True])
 def test_functional(root, tmp_path, capsys, supplied):
     options = {
-        "kind": "functional",
+        **interventions("functional"),
         "layers": [0],
         "count": 4,
         "controls": 2,
@@ -192,7 +195,7 @@ def test_functional(root, tmp_path, capsys, supplied):
 
 def test_rejections(root, tmp_path):
     output = tmp_path / "out"
-    options = json.dumps({"kind": "scan", "count": 2})
+    options = json.dumps({**interventions("scan"), "count": 2})
     identity = Checkpoint(root).identity
     for args in (
         [root, output, "wrong", options],
@@ -207,7 +210,7 @@ def test_rejections(root, tmp_path):
 
 
 def test_contextual_summary(root, tmp_path, monkeypatch, capsys):
-    def evaluate(model, output, kind):
+    def evaluate(model, output, kind, **kwargs):
         assert kind == "contextual"
         assert model == root
         output.mkdir()
@@ -221,7 +224,14 @@ def test_contextual_summary(root, tmp_path, monkeypatch, capsys):
         (output / "report.json").write_text(json.dumps(report))
 
     monkeypatch.setattr("weightlab.adapters.evaluate_study", evaluate)
-    main([root, tmp_path / "out", Checkpoint(root).identity, '{"kind":"contextual"}'])
+    main(
+        [
+            root,
+            tmp_path / "out",
+            Checkpoint(root).identity,
+            json.dumps(interventions("contextual")),
+        ]
+    )
     assert _result(capsys.readouterr().out)["summary"]["correct"] == {"target": 1}
 
 
@@ -234,11 +244,11 @@ def test_functional_auto_window(root, tmp_path, capsys):
     arrays = load_file(weights)
     arrays[EMBED] = np.tile(arrays[EMBED], (52, 1))
     save_file(arrays, weights)
-    options = parse_options({"kind": "functional"}, False)
+    options = parse_options(interventions("functional"))
     main([root, tmp_path / "job", Checkpoint(root).identity, json.dumps(options)])
     summary = _result(capsys.readouterr().out)["summary"]
     actual = json.loads((tmp_path / "job/report.json").read_text())
-    direct = replay(root, tmp_path / "direct")
+    direct = replay(root, tmp_path / "direct", layers=[0], expert=0, factor=0.9)
     assert actual == direct
     assert summary["start"] == 512 and summary["count"] == 8
     assert actual["layers"][0]["target"]["expert"] == 0
@@ -257,7 +267,7 @@ def test_functional_auto_capture_window(root, tmp_path, capsys):
             root,
             tmp_path / "job",
             Checkpoint(root).identity,
-            '{"kind":"functional"}',
+            json.dumps(interventions("functional")),
             source,
         ]
     )
@@ -268,16 +278,17 @@ def test_functional_auto_capture_window(root, tmp_path, capsys):
 
 @pytest.mark.parametrize("kind", ["functional", "router"])
 def test_expert_limit(kind):
-    assert parse_options({"kind": kind, "expert": 1023}, False)["expert"] == 1023
+    assert parse_options({**interventions(kind), "expert": 1023})["expert"] == 1023
     with pytest.raises(ValueError):
-        parse_options({"kind": kind, "expert": 1024}, False)
+        parse_options({**interventions(kind), "expert": 1024})
 
 
 def test_catalog_resolves_top_k(root, tmp_path):
     from weightlab.jobs import Jobs
 
-    manager = Jobs(Checkpoint(root), tmp_path / "jobs")
-    assert manager.catalog()["experiments"]["router"]["defaults"]["top_k"] == 2
+    cp = Checkpoint(root)
+    manager = Jobs(tmp_path / "jobs")
+    assert manager.catalog(cp)["experiments"]["router"]["defaults"]["top_k"] == 2
 
 
 def test_worker_inherits_openblas(monkeypatch, root, tmp_path):
@@ -289,3 +300,47 @@ def test_worker_inherits_openblas(monkeypatch, root, tmp_path):
         _worker(Checkpoint(root), tmp_path / "job", {}, None)["OPENBLAS_NUM_THREADS"]
         == "3"
     )
+
+
+def test_job_requirements(root, tmp_path):
+    from weightlab.jobs import Jobs
+
+    cp = Checkpoint(root)
+    manager = Jobs(tmp_path / "jobs")
+    info = manager.start(cp, "router")
+    assert info["supported"] is False and set(info["missing_requirements"]) == {
+        "layer",
+        "expert",
+        "factor",
+    }
+    info = manager.start(cp, "contextual", {"layer": 0, "factor": 0.5})
+    assert (
+        not info["supported"]
+        and info["unsupported_reason"]
+        and info["missing_requirements"]
+    )
+    assert not manager.records and not manager.directory.exists()
+
+
+def test_missing_fanout_requires_explicit_top_k(root, tmp_path):
+    from weightlab.jobs import Jobs
+
+    (root / "config.json").unlink()
+    cp = Checkpoint(root / "weights.safetensors")
+    manager = Jobs(tmp_path / "jobs")
+    experiments = manager.catalog(cp)["experiments"]
+    for kind in ("router", "scan", "functional"):
+        assert experiments[kind]["supported"]
+        assert "top_k" not in experiments[kind]["defaults"]
+        assert "top_k" in experiments[kind]["required"]
+        opts = interventions(kind)
+        opts.pop("kind")
+        assert manager.start(cp, kind, opts)["missing_requirements"] == ["top_k"]
+    for kind in ("contextual", "confirm", "reliability", "block_replay"):
+        info = experiments[kind]
+        assert (
+            not info["supported"]
+            and info["unsupported_reason"]
+            and info["missing_requirements"]
+        )
+    assert not manager.records

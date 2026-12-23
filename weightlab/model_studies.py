@@ -187,6 +187,7 @@ def evaluate(runtime, kind, output):
     if run is None:
         raise ValueError("Unknown study")
     opts = runtime.options
+    opts.require_intervention("transformers")
     output = Path(output).resolve()
     if output.exists() or output.is_relative_to(runtime.cp.root):
         raise ValueError("Choose a fresh output outside the checkpoint")

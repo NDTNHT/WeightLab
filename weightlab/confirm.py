@@ -268,14 +268,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("output", type=Path)
-    args = parser.parse_args()
+    from .swift_settings import study_arguments
+
+    args, settings = study_arguments(parser)
     if args.output.exists() or args.output.resolve().is_relative_to(
         args.root.resolve()
     ):
         raise ValueError("Use a fresh output outside the model")
     from .adapters import evaluate_study
 
-    evaluate_study(args.root, args.output, "confirm")
+    evaluate_study(args.root, args.output, "confirm", **settings)
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ class FakeRuntime:
         self.cp = SimpleNamespace(identity="local", root=tmp_path / "model")
         self.options = Study(
             layer=1,
+            factor=0.9,
             capture_layers=(0, 2),
             bypass_layers=(0, 2),
             pilot_count=4,

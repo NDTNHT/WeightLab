@@ -14,7 +14,7 @@ For an open investigation, define a comparison population and potential confound
 
 ## Optional downstream evaluation
 
-Use only when the user asks for a behavioral objective and the server exposes the evaluation tools via `--evaluation`. WeightLab consumes externally graded outcomes. It does not run full-model inference or grade answers.
+Use these diagnostics for a behavioral objective. They consume externally graded outcomes. Check `job_catalog` separately for supported forward experiments on a given target.
 
 For `paired_evaluation`, align identical item IDs in identical order and use matched decoding budgets, seeds and grading criteria. Track dataset versions and exclusions. Use independent examples as units. The following small example shows the call shape only.
 

@@ -1,4 +1,4 @@
-"""Supervise one local worker. No shell, caller-chosen paths or commands."""
+"""Supervise a local worker for one target using fixed experiment programs."""
 
 import json
 import os
@@ -7,12 +7,9 @@ import sys
 import time
 from pathlib import Path
 from threading import Lock, Thread
-from typing import Literal
 from uuid import uuid4
 
-from mcp.types import ToolAnnotations
-
-from .job_worker import parse_options, study_fields
+from .job_worker import PROBES, _Study, parse_options, study_fields
 
 KINDS = {
     "router": "Phase 3: single main router on embeddings, not inference",
@@ -23,7 +20,7 @@ KINDS = {
     "reliability": "Phase 7: answer rotations, calibration, direct answers and layer interventions",
     "block_replay": "Temporarily edit one text decoder block. Replay all later blocks and compare A-D scores. Use a relative parameter name or operation=residual.",
 }
-GPU = {"contextual", "confirm", "reliability", "block_replay"}
+FORWARD = {"contextual", "confirm", "reliability", "block_replay"}
 LIMIT = 32
 
 
@@ -34,7 +31,7 @@ def _worker(cp, output, settings, capture):
         "-u",
         "-m",
         "weightlab.job_worker",
-        str(cp.root),
+        str(cp.path),
         str(output),
         cp.identity,
         json.dumps(settings, allow_nan=False),
@@ -69,105 +66,118 @@ def _stop(proc):
             proc.wait(timeout=3)
 
 
+def unsupported(reason, *missing):
+    return {
+        "supported": False,
+        "unsupported_reason": reason,
+        "missing_requirements": list(missing) or [reason],
+    }
+
+
 class Jobs:
-    def __init__(self, cp, directory, *, gpu=False, protected=()):
-        self.cp = cp
+    def __init__(self, directory):
         self.directory = Path(directory).resolve()
-        if any(
-            self.directory.is_relative_to(Path(x).resolve())
-            for x in (cp.root, *protected)
-            if x is not None
-        ):
-            raise ValueError(
-                "Choose a jobs directory outside model, reference and capture directories"
-            )
-        self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.gpu = gpu
         self.lock = Lock()
         self.closed = False
         self.active = None
         self.records = {}
 
-    def catalog(self):
-        kinds = {}
-        for k, description in KINDS.items():
-            enabled = k not in GPU or self.gpu
-            if k == "block_replay":
+    def _capability(self, cp, kind):
+        entry = {"description": KINDS[kind], "defaults": {}, "required": []}
+        try:
+            if kind in FORWARD:
+                from .adapters import adapter, runtime_requirements
                 from .block_replay import replay_catalog
 
-                kinds[k] = replay_catalog(self.cp, enabled, description)
-                continue
-            defaults = parse_options({"kind": k}, allow_gpu=True) if enabled else {}
-            if k in GPU and enabled:
-                from .adapters import adapter
-                from .job_worker import _GPU
-
-                try:
-                    backend, _, depth = adapter(self.cp)
-                    description += f". {backend}, {depth} blocks. " + (
-                        "Scales decoder residual updates."
-                        if backend == "transformers"
-                        else "Scales a router row."
+                if getattr(cp, "single_file", False):
+                    raise ValueError(
+                        "Forward studies require a checkpoint directory with config.json and tokenizer"
                     )
-                except (ValueError, TypeError, AttributeError) as exc:
-                    enabled = False
-                    description += f". {exc}"
-            if k not in GPU and hasattr(self.cp, "tensors"):
-                from .expert_scan import layout, router_layers, router_names, scan_count
+                if kind == "block_replay":
+                    entry.update(replay_catalog(cp, KINDS[kind]))
+                    entry["required"] = entry["options"]["required"]
+                backend, stack, depth = adapter(cp)
+                entry.update(backend=backend, stack=stack, decoder_blocks=depth)
+                if kind != "block_replay":
+                    fields = study_fields(kind, backend)
+                    schema = _Study.model_json_schema()["properties"]
+                    entry["options"] = {k: schema[k] for k in sorted(fields)}
+                    entry["required"] = ["layer", "factor"]
+                    if backend == "qwen4_stream":
+                        entry["required"].append("expert")
+                missing = runtime_requirements(cp, backend)
+                if missing:
+                    return {
+                        **entry,
+                        "enabled": False,
+                        **unsupported(
+                            "Missing runtime requirements: " + ", ".join(missing),
+                            *missing,
+                        ),
+                    }
+            else:
+                from .expert_scan import (
+                    layout,
+                    router_layers,
+                    router_names,
+                    routing_top_k,
+                )
 
-                try:
-                    layers = router_layers(self.cp)
-                    vocab = self.cp.tensors[router_names(self.cp)[0]].shape[0]
-                    if k == "router":
-                        defaults.update(layer=layers[0], count=min(128, vocab))
-                    else:
-                        layout(self.cp)
-                        if k == "scan":
-                            defaults.update(count=scan_count(vocab))
-                    description += f". {len(layers)} routed blocks."
-                except (
-                    ValueError,
-                    TypeError,
-                    AttributeError,
-                    KeyError,
-                    IndexError,
-                ) as exc:
-                    enabled = False
-                    description += f". {exc}"
-            if k == "router":
-                from .expert_scan import routing_top_k
-
-                try:
-                    defaults["top_k"] = routing_top_k(self.cp)
-                except (ValueError, TypeError, AttributeError):
-                    description += (
-                        ". Supply top_k explicitly (no unambiguous routing config)."
+                schema = PROBES[kind].model_json_schema()
+                entry["required"] = [k for k in schema["required"] if k != "kind"]
+                entry["options"] = {
+                    k: v for k, v in schema["properties"].items() if k != "kind"
+                }
+                entry["defaults"] = {
+                    k: v["default"]
+                    for k, v in entry["options"].items()
+                    if v.get("default") is not None
+                }
+                entry["routed_layers"] = list(router_layers(cp))
+                embedding, prefix = router_names(cp)
+                if not entry["routed_layers"] or embedding not in cp.tensors:
+                    raise ValueError("Missing router weights or token embeddings")
+                table = cp.tensors[embedding]
+                valid = []
+                for index in entry["routed_layers"]:
+                    gate = cp.tensors[prefix.format(index) + "gate.weight"]
+                    if (
+                        len(table.shape) == len(gate.shape) == 2
+                        and gate.shape[1] == table.shape[1]
+                        and gate.shape[0] > 1
+                        and all(
+                            t.dtype in {"BF16", "F16", "F32", "F64"}
+                            for t in (gate, table)
+                        )
+                    ):
+                        valid.append(index)
+                if not valid:
+                    raise ValueError(
+                        "Expected aligned floating-point router and embedding matrices"
                     )
-                description += " Null controls uses up to eight other experts."
-            elif k == "functional":
-                description += ". Automatic start skips both default scan windows for embeddings or starts at zero for captures. Null layers selects first, middle and last or all captured layers. Null count uses remaining rows up to the probe limit. Null controls uses up to eight other experts."
-            kinds[k] = {
-                "description": description,
-                "enabled": enabled,
-                "gpu": k in GPU,
-                "defaults": {key: v for key, v in defaults.items() if key != "kind"},
-            }
-            if k in GPU and enabled:
-                from .swift_settings import resolve
+                entry["routed_layers"] = valid
+                try:
+                    entry["defaults"]["top_k"] = routing_top_k(cp)
+                except (ValueError, TypeError):
+                    entry["required"].append("top_k")
+                if kind != "router":
+                    layout(cp, top_k=entry["defaults"].get("top_k", 1))
+        except (
+            ValueError,
+            TypeError,
+            AttributeError,
+            KeyError,
+            IndexError,
+            ImportError,
+            OSError,
+        ) as exc:
+            return {**entry, "enabled": False, **unsupported(str(exc))}
+        return {**entry, "enabled": True, "supported": True}
 
-                fields = study_fields(k, backend)
-                schema = _GPU.model_json_schema()["properties"]
-                opts = resolve(depth, backend, resolve_device=False).model_dump(
-                    mode="json"
-                )
-                kinds[k].update(
-                    backend=backend,
-                    options={f: schema[f] for f in sorted(fields)},
-                    defaults={f: opts[f] for f in sorted(fields)},
-                )
+    def catalog(self, cp):
         return {
-            "experiments": kinds,
-            "checkpoint": self.cp.identity,
+            "experiments": {k: self._capability(cp, k) for k in KINDS},
+            "checkpoint": cp.identity,
             "concurrency": 1,
             "retained_jobs": LIMIT,
             "scope": "One server session. Fixed programs only. Output persists locally.",
@@ -178,37 +188,66 @@ class Jobs:
             raise ValueError("Unknown or expired job ID")
         return self.records[job_id]
 
-    def start(self, kind, options=None, capture_job_id=None):
-        if kind not in KINDS or (kind in GPU and not self.gpu):
-            raise ValueError(
-                "Unknown or disabled experiment: check job_catalog and --gpu-jobs"
-            )
+    def start(self, cp, kind, options=None, capture_job_id=None, *, protected=()):
+        if any(self.directory.is_relative_to(path) for path in (cp.path, *protected)):
+            raise ValueError("Store jobs outside input paths")
+        if kind not in KINDS:
+            raise ValueError("Unknown experiment. Check job_catalog")
         if options is None:
             options = {}
         if not isinstance(options, dict) or "kind" in options:
             raise ValueError("Specify kind separately")
         if capture_job_id is not None and kind != "functional":
             raise ValueError("Only functional replay accepts captures")
-        settings = parse_options({"kind": kind, **options}, allow_gpu=self.gpu)
-        if kind == "block_replay":
-            from .block_replay import ReplayPlan
+        info = self._capability(cp, kind)
+        if not info["supported"]:
+            return unsupported(
+                info["unsupported_reason"], *info["missing_requirements"]
+            )
+        missing = [name for name in info["required"] if options.get(name) is None]
+        if missing:
+            return unsupported(
+                "Supply explicit experiment parameters: " + ", ".join(missing), *missing
+            )
+        try:
+            settings = parse_options({"kind": kind, **options})
+            if kind == "block_replay":
+                from .block_replay import ReplayPlan
 
-            ReplayPlan.model_validate(options).preflight(self.cp)
-        elif kind in GPU and hasattr(self.cp, "tensors"):
-            from .adapters import adapter
-            from .swift_settings import resolve
+                ReplayPlan.model_validate(options).preflight(cp)
+            elif kind in FORWARD:
+                from .swift_settings import resolve
 
-            backend, _, depth = adapter(self.cp)
-            if options.keys() - study_fields(kind, backend):
-                raise ValueError("Unsupported option for this adapter")
-            resolve(depth, backend, options, resolve_device=False)
+                backend = info["backend"]
+                if options.keys() - study_fields(kind, backend):
+                    raise ValueError("Unsupported option for this adapter")
+                resolve(info["decoder_blocks"], backend, options, resolve_device=False)
+            else:
+                from .expert_scan import layout
+
+                if kind != "router":
+                    layout(cp, top_k=settings["top_k"])
+                layers = settings.get(
+                    "layers", [settings["layer"]] if "layer" in settings else []
+                )
+                if any(index not in info["routed_layers"] for index in layers):
+                    return unsupported(
+                        "Layer has no supported router", "routed layer indices"
+                    )
+        except (ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
+            return unsupported(str(exc)[:300])
         with self.lock:
             if self.closed or self.active:
                 raise ValueError("Server closed or experiment already running")
             capture = None
             if capture_job_id is not None:
                 prev = self._get(capture_job_id)
-                if prev["kind"] != "contextual" or prev["status"] != "completed":
+                if (
+                    prev["target_path"] != str(cp.path)
+                    or prev["checkpoint"] != cp.identity
+                    or prev["kind"] != "contextual"
+                    or prev["status"] != "completed"
+                ):
                     raise ValueError(
                         "Use a completed contextual job for functional replay"
                     )
@@ -221,17 +260,19 @@ class Jobs:
                     raise ValueError("Missing or redirected captures")
             if self.directory.resolve() != self.directory:
                 raise ValueError("Jobs directory changed")
+            self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
             uid = uuid4().hex
             path = self.directory / uid
-            proc = _worker(self.cp, path, settings, capture)
+            proc = _worker(cp, path, settings, capture)
             record = {
                 "job_id": uid,
+                "target_path": str(cp.path),
                 "kind": kind,
                 "status": "running",
                 "progress": "Starting",
                 "started": time.time(),
                 "output": str(path),
-                "checkpoint": self.cp.identity,
+                "checkpoint": cp.identity,
                 "options": settings,
                 "capture_job_id": capture_job_id,
             }
@@ -251,6 +292,7 @@ class Jobs:
 
     def _watch(self, proc, record):
         result = None
+        failure = None
         last = "Worker exited without a result"
         try:
             with proc.stdout as pipe:
@@ -266,6 +308,18 @@ class Jobs:
                         ):
                             raise ValueError("Invalid result")
                         result = data
+                    elif line.startswith("UNSUPPORTED "):
+                        data = json.loads(line[12:])
+                        if (
+                            not isinstance(data, dict)
+                            or not isinstance(data.get("unsupported_reason"), str)
+                            or not isinstance(data.get("missing_requirements"), list)
+                        ):
+                            raise ValueError("Invalid failure payload")
+                        failure = unsupported(
+                            data["unsupported_reason"], *data["missing_requirements"]
+                        )
+                        last = failure["unsupported_reason"]
                     elif line:
                         last = line[:240]
                         with self.lock:
@@ -287,7 +341,12 @@ class Jobs:
             elif proc.returncode == 0 and result is not None:
                 record.update(status="completed", result=result, progress="Completed")
             else:
-                record.update(status="failed", error=last, progress="Failed")
+                record.update(
+                    status="failed",
+                    error=last,
+                    progress="Failed",
+                    **(failure or unsupported(last)),
+                )
             record.update(finished=time.time(), exit_code=proc.returncode)
             self.active = None
 
@@ -324,55 +383,3 @@ class Jobs:
             active = self.active
         if active:
             self.cancel(active[1]["job_id"])
-
-    def register(self, server, read):
-        @server.tool(annotations=read)
-        def job_catalog() -> dict[str, object]:
-            """List experiments, enabled kinds, defaults, resource needs and limits."""
-            return self.catalog()
-
-        @server.tool(
-            annotations=ToolAnnotations(
-                readOnlyHint=False,
-                destructiveHint=False,
-                idempotentHint=False,
-                openWorldHint=False,
-            )
-        )
-        def job_start(
-            kind: Literal[
-                "router",
-                "scan",
-                "functional",
-                "contextual",
-                "confirm",
-                "reliability",
-                "block_replay",
-            ],
-            options: dict | None = None,
-            capture_job_id: str | None = None,
-        ) -> dict[str, object]:
-            """Start an approved local experiment. See job_catalog for options. Only functional accepts a completed contextual capture_job_id. Poll job_status; do not resubmit."""
-            return self.start(kind, options, capture_job_id)
-
-        @server.tool(annotations=read)
-        def job_status(job_id: str) -> dict[str, object]:
-            """Get progress, terminal state, compact results and relative artifact names."""
-            return self.status(job_id)
-
-        @server.tool(annotations=read)
-        def job_list() -> dict[str, object]:
-            """List up to 32 jobs in this server session, newest first."""
-            return self.listing()
-
-        @server.tool(
-            annotations=ToolAnnotations(
-                readOnlyHint=False,
-                destructiveHint=True,
-                idempotentHint=True,
-                openWorldHint=False,
-            )
-        )
-        def job_cancel(job_id: str) -> dict[str, object]:
-            """Stop a worker. Partial output may remain; finished jobs are unchanged."""
-            return self.cancel(job_id)

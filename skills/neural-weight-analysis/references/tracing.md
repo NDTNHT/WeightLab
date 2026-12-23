@@ -28,7 +28,7 @@ Red keeps its lead at block 4 despite a label swap, then loses it at 9. A tie is
 
 ## Read traces from SafeTensors
 
-Start the server with `--evaluation --captures DIR`. Find tensor names with `tensor_inventory` (`source: "captures"`). Supply exact names, not paths. Both tools remain listed in evaluation mode without a capture directory, but calls then fail. They read whole named tensors without returning raw states or modifying files.
+Include `target_path` and `captures_path` at the top level of each request. Find tensor names with `tensor_inventory` (`"source":"captures"`). Supply exact tensor names inside the selectors. Missing captures produce an unsupported response. They read whole named tensors without returning raw states or modifying files.
 
 For example, store the two residual arrays and candidate head from the layerwise example as floating-point tensors named `trace.clean`, `trace.variant` and `trace.head`. Pass the inner object of each example to the corresponding tool:
 
@@ -44,4 +44,4 @@ The first example has a final margin change of −2; the second loses the lead a
 
 Use F16, BF16, F32 or F64 tensors with finite values of magnitude at most 1e30. Both states must have equal shape [1–256 blocks, 1–1024 items, 1–32768 features] and at most 2,000,000 values each. The head must have 2–32 rows and the same width. For larger runs, export smaller block groups with identical item order; differences from the previous layer reset on each call.
 
-Save the request with the report. `capture_checkpoint` identifies the configured capture inventory (metadata, not all contents). Per-role `provenance` includes tensor name, shard, shape, stored dtype and SHA-256 over row-major stored tensor bytes before conversion to FP64.
+Save the request with the report. `capture_checkpoint` identifies the selected capture inventory (metadata, not all contents). Per-role `provenance` includes tensor name, shard, shape, stored dtype and SHA-256 over row-major stored tensor bytes before conversion to FP64.

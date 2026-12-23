@@ -67,7 +67,7 @@ def grade(logits, keys):
     }
 
 
-def match(norms, hits, target=DEFAULTS.expert, factor=DEFAULTS.factor):
+def match(norms, hits, target, factor):
     size = abs(1 - factor) * norms[target]
     pool = [i for i, n in enumerate(norms) if i != target and n >= size and n > 0]
     if not size or len(pool) < 2:
@@ -86,14 +86,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("output", type=Path)
-    args = parser.parse_args()
+    from .swift_settings import study_arguments
+
+    args, settings = study_arguments(parser)
     if args.output.exists() or args.output.resolve().is_relative_to(
         args.root.resolve()
     ):
         raise ValueError("Use a new output outside the checkpoint")
     from .adapters import evaluate_study
 
-    evaluate_study(args.root, args.output, "contextual")
+    evaluate_study(args.root, args.output, "contextual", **settings)
 
 
 if __name__ == "__main__":

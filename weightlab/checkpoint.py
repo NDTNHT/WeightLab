@@ -155,14 +155,30 @@ _DECODER_TENSOR = re.compile(
 
 class Checkpoint:
     def __init__(self, root: Path):
-        self.root = Path(root).resolve()
-        if not self.root.is_dir():
-            raise ValueError("Supply a checkpoint directory")
+        target = Path(root).expanduser()
+        if (
+            target.is_symlink()
+            or getattr(target.lstat(), "st_file_attributes", 0)
+            & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise ValueError(
+                "Expected a regular checkpoint file or directory, not a link"
+            )
+        self.path = target.resolve()
+        self.single_file = self.path.is_file()
+        if self.single_file:
+            if self.path.suffix.lower() != ".safetensors":
+                raise ValueError("Expected a .safetensors file or checkpoint directory")
+            self.root = self.path.parent
+        elif self.path.is_dir():
+            self.root = self.path
+        else:
+            raise ValueError("Expected a regular file or checkpoint directory")
         self.tensors: dict[str, Tensor] = {}
         self._files = {}
         digest = hashlib.sha256()
         self._metadata_bytes = {}
-        self.config = self._metadata("config.json", digest)
+        self.config = {} if self.single_file else self._metadata("config.json", digest)
         text = self.config.get("text_config") or self.config
         if not isinstance(text, dict):
             raise TypeError("Invalid text_config")
@@ -174,8 +190,11 @@ class Checkpoint:
         if not isinstance(quant, dict):
             raise TypeError("Invalid quantization_config")
         self.block = quant.get("weight_block_size")
-        index = self._metadata("model.safetensors.index.json", digest)
-        if (self.root / "model.safetensors.index.json").exists():
+        mapping = None
+        if self.single_file:
+            names = [self.path.name]
+        elif (self.root / "model.safetensors.index.json").exists():
+            index = self._metadata("model.safetensors.index.json", digest)
             mapping = index.get("weight_map")
             if (
                 not isinstance(mapping, dict)
@@ -185,14 +204,13 @@ class Checkpoint:
                 raise ValueError("Invalid SafeTensors weight_map")
             names = sorted(set(mapping.values()))
         else:
-            mapping = None
             names = sorted(p.name for p in self.root.glob("*.safetensors"))
         if not names or len(names) > 4096:
             raise ValueError("Expected 1 to 4096 SafeTensors shards")
         layout = digest.copy()
         budget = 128 << 20
         for name in names:
-            if not name.endswith(".safetensors"):
+            if not name.lower().endswith(".safetensors"):
                 raise ValueError("Expected a .safetensors filename")
             with self._path(name).open("rb") as stream:
                 stamp = self._stamp(stream)
@@ -202,6 +220,8 @@ class Checkpoint:
                     raise ValueError(f"Bad or oversized SafeTensors header in {name}")
                 budget -= n
                 header = stream.read(n)
+                if len(header) != n or self._stamp(stream) != stamp:
+                    raise ValueError("Checkpoint changed while reading the header")
                 digest.update(json.dumps([name, stamp, n]).encode())
                 digest.update(header)
                 layout.update(json.dumps([name, (stamp[0], 0), n]).encode())
@@ -223,6 +243,7 @@ class Checkpoint:
         self._summary = {
             "decoder_blocks": depth,
             "identity": self.identity,
+            "layout_identity": self.layout_identity,
             "identity_scope": "metadata, shard names, sizes, mtimes and headers only",
             "model_type": text.get("model_type"),
             "architecture": {
@@ -278,8 +299,7 @@ class Checkpoint:
         self._metadata_bytes[name] = hashlib.sha256(data).hexdigest()
         return _object(data)
 
-    def content_digest(self):
-        """Hash every configured file, independent of its location and timestamps."""
+    def _directory_metadata(self):
         hashes = dict(self._metadata_bytes)
         for name in ("config.json", "model.safetensors.index.json"):
             if name in hashes:
@@ -295,6 +315,11 @@ class Checkpoint:
             p.name for p in self.root.glob("*.safetensors")
         } != set(self._files):
             raise ValueError("Shard list changed. Reopen before hashing.")
+        return hashes
+
+    def content_digest(self):
+        """Hash one file directly or a directory's canonical manifest of file digests."""
+        hashes = {} if self.single_file else self._directory_metadata()
         for name, expected in self._files.items():
             with self._path(name).open("rb") as stream:
                 if self._stamp(stream) != expected:
@@ -302,6 +327,13 @@ class Checkpoint:
                 hashes[name] = hashlib.file_digest(stream, "sha256").hexdigest()
                 if self._stamp(stream) != expected:
                     raise ValueError("Shard changed while hashing.")
+        if self.single_file:
+            return {
+                "identity": self.identity,
+                "content_sha256": hashes[self.path.name],
+                "files": 1,
+                "scope": "SHA-256 of the selected SafeTensors file bytes",
+            }
         manifest = json.dumps(hashes, sort_keys=True, separators=(",", ":")).encode(
             "ascii"
         )

@@ -13,7 +13,9 @@ from weightlab.experiments import Edit, Lab, Limits, Matrix, transform
 from weightlab.server import build
 
 
-def invoke(server, tool, **kwargs):
+def invoke(session, tool, **kwargs):
+    server, root = session
+    kwargs.update(target_path=str(root), reference_path=str(root))
     with pytest.raises(StopIteration) as done:
         server.call_tool(tool, kwargs).send(None)
     result = done.value.value[1]
@@ -43,8 +45,8 @@ def test_precision_roundtrip(tmp_path, precision, dtype, scale, zp):
     path = tmp_path / "m.safetensors"
     save_file({"w": a}, path)
     before = path.read_bytes()
-    db = tmp_path / "test.db"
-    server = build(Lab(Checkpoint(tmp_path), db))
+    db = tmp_path.parent / (tmp_path.name + ".db")
+    server = (build(db=db), tmp_path)
     args = {
         "matrix": {"name": "w"},
         "edit": {"operation": "row", "index": 0, "factor": 0.89},
@@ -68,7 +70,7 @@ def test_precision_roundtrip(tmp_path, precision, dtype, scale, zp):
     lab = Lab(Checkpoint(tmp_path), db)
     m = Matrix(name="w", patch=saved["patch"])
     np.testing.assert_array_equal(lab.read(m), a)
-    result = invoke(build(lab), "verify_patch", patch=m.patch)
+    result = invoke((build(db=lab.db), tmp_path), "verify_patch", patch=m.patch)
     assert (
         result["storage_matches"]
         and result["original_matches"]
@@ -93,7 +95,7 @@ def test_integer_block_decode(tmp_path):
         tmp_path / "m.safetensors",
     )
     lab = Lab(Checkpoint(tmp_path), tmp_path / "db")
-    server = build(lab)
+    server = (build(db=lab.db), tmp_path / "m.safetensors")
     sel = {
         "name": "w",
         "expert": 1,
@@ -182,7 +184,7 @@ def test_streaming_decode(tmp_path):
     y = (x.astype(float) - 12) * s.repeat(2, 1).repeat(3, 2)[:, :3, :5]
     save_file({"w": x, "s": s, "ref": y}, tmp_path / "w.safetensors")
     cp = Checkpoint(tmp_path)
-    server = build(Lab(cp, tmp_path / "db", cp))
+    server = (build(), tmp_path)
     spec = {"scale": "s", "block_size": [2, 3], "zero_point": 12}
     parts = [
         tile.flatten()

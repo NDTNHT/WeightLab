@@ -1,4 +1,4 @@
-"""Operator-configured study design and model-derived Swift input validation."""
+"""Per-call study design and model-derived Swift input validation."""
 
 import json
 import os
@@ -13,9 +13,9 @@ class Study(BaseModel):
     model_config = ConfigDict(
         extra="forbid", strict=True, frozen=True, allow_inf_nan=False
     )
-    layer: int = Field(default=0, ge=0)
-    expert: int = Field(default=0, ge=0)
-    factor: float = Field(default=0.9, ge=0, lt=1)
+    layer: int | None = Field(default=None, ge=0)
+    expert: int | None = Field(default=None, ge=0)
+    factor: float | None = Field(default=None, ge=0, lt=1)
     capture_layers: tuple[int, ...] = Field(default=(), max_length=8)
     bypass_layers: tuple[int, ...] = Field(default=(), max_length=8)
     pilot_count: int = Field(default=32, ge=1, le=256)
@@ -28,7 +28,7 @@ class Study(BaseModel):
     )
     batch_size: int = Field(default=16, ge=1, le=256)
     max_length: int = Field(default=112, ge=1, le=4096)
-    pad_to: int | None = Field(default=96, ge=1, le=4096)
+    pad_to: int | None = Field(default=None, ge=1, le=4096)
     device: str = Field(default="auto", pattern=r"^(auto|cpu|mps|cuda(:[0-9]+)?)$")
     dtype: Literal["auto", "float32", "bfloat16", "float16"] = "auto"
     threads: int | None = Field(default=None, ge=1, le=1024)
@@ -44,7 +44,7 @@ class Study(BaseModel):
             0 <= v <= 400 for v in self.doses
         ):
             raise ValueError("Expected distinct dose percentages from 0 to 400")
-        if len(set(self.capture_layers) | {self.layer}) > 8:
+        if self.layer is not None and len(set(self.capture_layers) | {self.layer}) > 8:
             raise ValueError("At most eight capture layers including the intervention")
         for indices in (self.capture_layers, self.bypass_layers):
             if any(i < 0 for i in indices) or len(set(indices)) != len(indices):
@@ -55,7 +55,18 @@ class Study(BaseModel):
             raise ValueError("Assistant suffix must end with terminator")
         return self
 
+    def require_intervention(self, backend):
+        required = ["layer", "factor"]
+        if backend == "qwen4_stream":
+            required.append("expert")
+        elif self.expert is not None:
+            raise ValueError("Residual interventions do not accept an expert")
+        missing = [key for key in required if getattr(self, key) is None]
+        if missing:
+            raise ValueError("Missing intervention parameters: " + ", ".join(missing))
+
     def observed(self, c, *, reliability=False):
+        self.require_intervention("qwen4_stream")
         layers = self.bypass_layers if reliability else self.capture_layers
         if (
             max(self.layer, *layers, -1) >= c.num_hidden_layers
@@ -126,39 +137,47 @@ class Study(BaseModel):
 def resolve(depth, backend, settings=None, *, resolve_device=True):
     if not depth:
         raise ValueError("Empty decoder")
-    raw = json.loads(
-        os.environ.get(
-            "WEIGHTLAB_OPTIONS", os.environ.get("WEIGHTLAB_SWIFT_OPTIONS", "{}")
-        )
-    )
+    raw = json.loads(os.environ.get("WEIGHTLAB_OPTIONS", "{}"))
     if not isinstance(raw, dict):
         raise TypeError("Expected JSON object for WEIGHTLAB_OPTIONS")
-    layers = sorted({0, depth // 2, depth - 1})
-    defaults = {
-        "layer": depth // 2,
-        "expert": 0,
-        "capture_layers": layers,
-        "bypass_layers": layers,
-    }
+    runtime = {"device", "dtype", "threads", "batch_size", "max_length", "pad_to"}
+    values = {key: raw[key] for key in raw.keys() & runtime}
     if backend != "qwen4_stream":
-        defaults.update(pad_to=None, max_length=1024, batch_size=1)
-    values = {**defaults, **raw, **(settings or {})}
+        values.setdefault("max_length", 1024)
+        values.setdefault("batch_size", 1)
+    if settings is not None:
+        values.update(settings)
     if "rotations" not in values and "confirmation_per_domain" in values:
         values["rotations"] = min(64, 4 * values["confirmation_per_domain"])
     opts = Study.model_validate_json(json.dumps(values, allow_nan=False))
-    if max(opts.layer, *opts.capture_layers, *opts.bypass_layers) >= depth:
+    if settings is not None:
+        opts.require_intervention(backend)
+    indices = (*opts.capture_layers, *opts.bypass_layers, opts.layer)
+    if any(index is not None and index >= depth for index in indices):
         raise ValueError("Study layer outside decoder")
     if resolve_device and opts.device == "auto":
         import torch
 
-        opts = opts.model_copy(
-            update={"device": "cuda" if torch.cuda.is_available() else "cpu"}
-        )
+        device = "cpu"
+        if torch.cuda.is_available():
+            device = "cuda"
+        elif getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+            device = "mps"
+        opts = opts.model_copy(update={"device": device})
     return opts
 
 
-def study():
-    return Study.model_validate_json(os.environ.get("WEIGHTLAB_SWIFT_OPTIONS", "{}"))
+def study_arguments(parser):
+    parser.add_argument("--layer", required=True, type=int)
+    parser.add_argument("--factor", required=True, type=float)
+    parser.add_argument(
+        "--expert", type=int, help="Required for streamed router interventions"
+    )
+    args = parser.parse_args()
+    settings = {"layer": args.layer, "factor": args.factor}
+    if args.expert is not None:
+        settings["expert"] = args.expert
+    return args, settings
 
 
 def single_tokens(tok, symbols="ABCD"):

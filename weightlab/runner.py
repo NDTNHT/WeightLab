@@ -22,8 +22,8 @@ def replay(
     router,
     embedding,
     tokens,
-    expert=0,
-    factor=0.9,
+    expert,
+    factor,
     top_k=None,
     seed=42,
     controls=None,
@@ -58,6 +58,7 @@ def replay(
         and 1 <= top_k < count
         and type(controls) is int
         and 1 <= controls <= min(32, count - 1)
+        and type(factor) in (int, float)
         and 0 <= factor < 1
         and 0 <= seed < 2**32
         and count <= MAX_EXPERTS
@@ -181,14 +182,14 @@ def main():
     parser.add_argument("--router", required=True)
     parser.add_argument("--embedding", required=True)
     parser.add_argument("--tokens", type=int, nargs="+", required=True)
+    parser.add_argument("--expert", type=int, required=True)
     for name, default in [
-        ("expert", 0),
         ("top-k", None),
         ("seed", 42),
         ("controls", None),
     ]:
         parser.add_argument("--" + name, type=int, default=default)
-    parser.add_argument("--factor", type=float, default=0.9)
+    parser.add_argument("--factor", type=float, required=True)
     result = replay(**vars(parser.parse_args()))
     print(json.dumps(result["target"]))
 

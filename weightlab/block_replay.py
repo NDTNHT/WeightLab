@@ -14,11 +14,11 @@ from .swift_settings import Study, resolve
 PILOT_SIZE = Study().pilot_count
 
 
-def replay_catalog(cp, enabled, description):
+def replay_catalog(cp, description):
     schema = ReplayPlan.model_json_schema()
     entry = {
         "description": description,
-        "gpu": True,
+        "requires_inference": True,
         "enabled": False,
         "options": schema,
         "defaults": {
@@ -36,13 +36,7 @@ def replay_catalog(cp, enabled, description):
     entry.update(
         backend=backend, stack=stack, decoder_blocks=depth, block_range=[0, depth - 1]
     )
-    if not enabled:
-        entry["reason"] = "Requires --gpu-jobs"
-    else:
-        entry.update(
-            enabled=True,
-            example={"block": depth // 2, "operation": "residual", "value": 0.9},
-        )
+    entry.update(enabled=True, required=schema["required"])
     return entry
 
 

@@ -39,8 +39,6 @@ class Shards:
         self.options = options
         self.device = torch.device(options.device)
         self.dtype = None if options.dtype == "auto" else getattr(torch, options.dtype)
-        if self.dtype is None and self.device.type == "cpu":
-            self.dtype = torch.float32
         self.c = c
         if not 0 < c.num_experts_per_tok <= c.num_experts or c.hc_count < 1:
             raise ValueError("Invalid routing or embedding configuration")

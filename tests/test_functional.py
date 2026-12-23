@@ -35,6 +35,7 @@ def fixture(tmp_path):
         "output": tmp_path / "out",
         "layers": [0],
         "expert": 1,
+        "factor": 0.9,
         "start": 0,
         "count": 9,
         "controls": 2,
@@ -79,7 +80,7 @@ def test_capture_matches(fixture, tmp_path):
 
 
 def test_null(fixture):
-    r = replay(**fixture[0], factor=1)["layers"][0]
+    r = replay(**(fixture[0] | {"factor": 1}))["layers"][0]
     assert r["target"]["output_delta_l2"] == r["control_median_delta_l2"] == 0
 
 
@@ -229,9 +230,9 @@ def test_mixed_layers_and_large_projection_tiles(fixture, tmp_path, fmt, monkeyp
     save_file(data, root / "weights.safetensors")
     cp = Checkpoint(root)
     assert expert_scan.router_layers(cp) == [1]
-    out = expert_scan.scan(root, tmp_path / "scan")
+    out = expert_scan.scan(root, tmp_path / "scan", factor=0.9)
     assert out["layers"] == 1 and out["count_per_window"] == 3
-    result = replay(root, args["output"])
+    result = replay(root, args["output"], layers=[1], expert=0, factor=0.9)
     assert result["layers"][0]["layer"] == 1
     assert result["start"] == 6 and result["count"] == 3
     x = arrays[EMBED].astype(float)
@@ -265,3 +266,30 @@ def test_incompatible_layout(fixture, override):
     with pytest.raises(ValueError):
         replay(**args)
     assert not args["output"].exists()
+
+
+@pytest.mark.parametrize("key", ["expert", "factor", "layers"])
+def test_intervention_is_explicit(fixture, key):
+    args, _ = fixture
+    del args[key]
+    with pytest.raises(TypeError, match=key):
+        replay(**args)
+
+
+def test_standalone_stacked_experts(fixture, tmp_path):
+    from weightlab.expert_scan import scan
+
+    args, arrays = fixture
+    baseline = replay(**args)
+    base = PREFIX.format(0) + "experts."
+    gate, up = np.split(arrays.pop(base + "gate_up_proj"), 2, axis=1)
+    arrays[base + "gate_proj.weight"] = gate.copy()
+    arrays[base + "up_proj.weight"] = up.copy()
+    arrays[base + "down_proj.weight"] = arrays.pop(base + "down_proj")
+    path = tmp_path / "standalone.safetensors"
+    save_file(arrays, path)
+    args.update(root=path, output=tmp_path / "stacked")
+    with pytest.raises(ValueError, match="top_k"):
+        replay(**args)
+    assert replay(**args, top_k=2)["layers"] == baseline["layers"]
+    assert scan(path, tmp_path / "scan", factor=0.9, top_k=2)["positions"] == 4

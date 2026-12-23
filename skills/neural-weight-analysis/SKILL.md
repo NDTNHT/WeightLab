@@ -9,18 +9,18 @@ Answer the user's research question at the narrowest scope that supports it. For
 
 ## Establish the selection
 
-When available, call `model_list` and select the intended registered name with `model_select`. Selection is session-wide. Recheck checkpoint identity and `job_catalog` after switching. Use the detected decoder stack, actual layer range and supported options. Generic contextual studies capture block inputs. Only genuine router inputs are suitable for routed functional replay.
+Pass the absolute local `target_path` on each checkpoint, record or experiment request. Use the path that answers the user's question. A directory includes its shards and available metadata. A single `.safetensors` file isolates its tensors from neighboring files. Use `reference_path` for a second checkpoint and `captures_path` for saved observations, both at the top level. Paths apply only to that call. To switch inputs, change the path on the next call. Standalone metrics can use supplied observations directly.
 
 For weight measurements, use `checkpoint_summary` and filter `tensor_inventory` by `query`. Confirm the exact name, shape, dtype, file and byte offset. Check the source and identity of each checkpoint. Inferred roles are hints. Verify axis order, fused projection boundaries and expert layout against the model definition when interpreting them.
 
-- For stored bytes, call `inspect_region` with `{"region":{"name":"model.layers.0.mlp.gate.weight","bounds":[[1,2],[2,3]]}}`. Use one zero-based half-open range per axis. This selects row 1, column 2.
-- For decoded values, call `matrix_stats` with `{"matrix":{"name":"model.layers.0.mlp.gate.weight","rows":[1,2],"cols":[2,3]}}`. Matrix results and edit indices are slice-relative. Add the slice starts to report original coordinates. Use `expert` only for a verified expert-first rank-three stack.
+- For stored bytes, call `inspect_region` with `{"target_path":"/data/demo-model","region":{"name":"model.layers.0.mlp.gate.weight","bounds":[[1,2],[2,3]]}}`. Use one zero-based half-open range per axis. This selects row 1, column 2.
+- For decoded values, call `matrix_stats` with `{"target_path":"/data/demo-model","matrix":{"name":"model.layers.0.mlp.gate.weight","rows":[1,2],"cols":[2,3]}}`. Matrix results and edit indices are slice-relative. Add the slice starts to report original coordinates. Use `expert` only for a verified expert-first rank-three stack.
 
-Replace example names and bounds with inventory results. Keep direct selections within 4,000,000 elements. Preview pagination changes the displayed entries only. Use whole-tensor tools when a slice would change the question.
+Replace example paths, names and bounds with inventory results. Keep direct selections within 4,000,000 elements. Preview pagination changes the displayed entries only. Use whole-tensor tools when a slice would change the question.
 
 ## Choose a measurement
 
-Read the linked guide for the task at hand. Examples show complete tool arguments.
+Read the linked guide for the task at hand. For examples that omit paths, add the relevant top-level paths before calling a tool. If examples are keyed by tool name, use its inner object as the arguments.
 
 | Research question | Start with | Guide |
 |---|---|---|
@@ -39,7 +39,13 @@ Read the linked guide for the task at hand. Examples show complete tool argument
 | Is an edit unusual among comparable perturbations? | `random_control_distribution` | [Controls](references/controls.md) |
 | Does the answer survive removing choice labels? | `semantic_answer_consistency` | [Semantic grading](references/semantic.md) |
 
-The last five rows require --evaluation. For local hidden states, use `capture_representation_invariance` or `capture_layerwise_semantic_margin` with --captures rather than sending arrays. For a requested tracked evaluation use [manifest and outcome records](references/manifests.md): `save_manifest` before evaluation, `save_outcomes` with that exact ID and `export_experiment` with both IDs. These tools require --evaluation. Example JSON is keyed by tool name; pass its value as arguments. Preserve the item-to-answer mapping through each prompt variant, and test proposed mechanisms with matched controls before drawing causal conclusions.
+For local hidden states, call `capture_representation_invariance` or `capture_layerwise_semantic_margin` with `captures_path`. For a requested tracked evaluation, follow [manifest and outcome records](references/manifests.md). Use the same `target_path` for `save_manifest`, `save_outcomes` and `export_experiment`. Preserve the item-to-answer mapping through each prompt variant and test proposed mechanisms with matched controls.
+
+## Check runtime requirements
+
+Call `job_catalog` for the intended target. Choose parameters from the actual tensor layout and the experimental question. Specify intervention indices, scaling factors and observation layers explicitly. Use `block_replay` with a `plan` or `job_start` with `kind` and `options`. Poll `job_status` by `job_id`. Jobs may write reports and captures. Use them only for requested experiments. Generic contextual studies capture block inputs. Only genuine router inputs are suitable for routed functional replay.
+
+When `supported` is false, inspect `unsupported_reason` and `missing_requirements`. Continue with independent format-only measurements. Do not infer a failed hypothesis from an unavailable experiment.
 
 ## Report the result
 
