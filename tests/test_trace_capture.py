@@ -43,7 +43,18 @@ def capture(root, **extra):
 
 def server(cp):
     mcp = FastMCP("trace-test")
-    tracing.register(mcp, cp, ToolAnnotations(readOnlyHint=True))
+    import inspect
+    from functools import partial, update_wrapper
+    from types import SimpleNamespace
+
+    for fn in (
+        tracing.capture_layerwise_semantic_margin,
+        tracing.capture_representation_invariance,
+    ):
+        bound = partial(fn, SimpleNamespace(captures=cp))
+        bound.__signature__ = inspect.signature(bound)
+        update_wrapper(bound, fn)
+        mcp.add_tool(bound, annotations=ToolAnnotations(readOnlyHint=True))
     return mcp
 
 
@@ -97,7 +108,7 @@ def test_unchanged_registration_without_captures():
     assert {t.name for t in entries} == {DRIFT, LENS}
     assert all(t.annotations.readOnlyHint for t in entries)
     for name, args in [(DRIFT, MARGINS), (LENS, OPTIONS)]:
-        with pytest.raises(ToolError, match="--captures"):
+        with pytest.raises(ToolError, match="captures_path"):
             invoke(mcp, name, COMMON | args)
 
 

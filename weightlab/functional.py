@@ -175,22 +175,17 @@ def analyze(cp, layer, x, k, target, factor, controls):
     }
 
 
-def default_layers(indices, captures=None):
-    if captures is not None:
-        return [i for i in indices if f"router_input.{i}" in captures.tensors]
-    return sorted({indices[0], indices[len(indices) // 2], indices[-1]})
-
-
 def replay(
     root,
     output,
     *,
-    layers=None,
-    expert=0,
+    layers,
+    expert,
+    factor,
+    top_k=None,
     start=None,
     count=None,
     controls=None,
-    factor=0.9,
     captures=None,
 ):
     output = output.resolve()
@@ -201,15 +196,15 @@ def replay(
     ):
         raise ValueError("Use a new output outside input directories")
     cp = Checkpoint(root)
-    _, n, k, vocab = layout(cp)
+    _, n, k, vocab = layout(cp, top_k)
     indices = router_layers(cp)
     if start is None:
         start = 0 if captures is not None else 2 * scan_count(vocab)
     embedding, _ = router_names(cp)
     observations = Checkpoint(captures) if captures is not None else None
     source = observations or cp
-    if layers is None:
-        layers = default_layers(indices, observations)
+    if not isinstance(layers, (tuple, list)) or not layers:
+        raise ValueError("Supply explicit router layer indices")
     if controls is None:
         controls = min(8, n - 1)
     if type(start) is not int or start < 0:
@@ -299,16 +294,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--layers", type=int, nargs="+")
+    parser.add_argument("--layers", type=int, nargs="+", required=True)
+    parser.add_argument("--expert", type=int, required=True)
+    parser.add_argument("--top-k", type=int)
     parser.add_argument("--captures", type=Path)
     for key, default in [
-        ("expert", 0),
         ("start", None),
         ("count", None),
         ("controls", None),
     ]:
         parser.add_argument("--" + key, type=int, default=default)
-    parser.add_argument("--factor", type=float, default=0.9)
+    parser.add_argument("--factor", type=float, required=True)
     args = parser.parse_args()
     report = replay(**vars(args))
     for r in report["layers"]:

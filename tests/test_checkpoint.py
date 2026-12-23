@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,59 @@ import pytest
 from safetensors.numpy import save_file
 
 from weightlab.checkpoint import Checkpoint
+
+
+def test_isolated_file(tmp_path):
+    target = tmp_path / "bare weights.safetensors"
+    values = np.arange(6, dtype="f").reshape(2, 3)
+    save_file({"unfamiliar.kernel": values}, target)
+    (tmp_path / "config.json").write_text("invalid")
+    (tmp_path / "model.safetensors.index.json").write_text("invalid")
+    (tmp_path / "broken.safetensors").write_bytes(b"bad")
+    cp = Checkpoint(target)
+    assert cp.single_file and cp.path == target.resolve()
+    assert cp.root == tmp_path.resolve() and cp.config == {}
+    assert cp.summary()["model_type"] is None
+    assert cp.inventory()["total"] == 1
+    np.testing.assert_array_equal(cp.read("unfamiliar.kernel"), values)
+    digest = cp.content_digest()
+    assert digest["files"] == 1
+    assert digest["content_sha256"] == hashlib.sha256(target.read_bytes()).hexdigest()
+    sibling = tmp_path / "another.safetensors"
+    sibling.write_bytes(target.read_bytes())
+    assert (
+        Checkpoint(sibling).content_digest()["content_sha256"]
+        == digest["content_sha256"]
+    )
+    assert cp.content_digest() == digest
+    target.write_bytes(b"")
+    with pytest.raises(ValueError, match="changed"):
+        cp.content_digest()
+    with pytest.raises(ValueError, match="changed"):
+        cp.read("unfamiliar.kernel")
+
+
+def test_reject_invalid_file_target(tmp_path):
+    target = tmp_path / "weights.pt"
+    save_file({"bias": np.ones(1)}, target)
+    with pytest.raises(ValueError, match="safetensors"):
+        Checkpoint(target)
+    broken = tmp_path / "bad.safetensors"
+    broken.write_bytes((2**60).to_bytes(8, "little"))
+    with pytest.raises(ValueError, match="header"):
+        Checkpoint(broken)
+
+
+def test_reject_file_link(tmp_path):
+    target = tmp_path / "weights.safetensors"
+    save_file({"x": np.ones(1)}, target)
+    link = tmp_path / "link.safetensors"
+    try:
+        link.symlink_to(target)
+    except OSError:
+        pytest.skip("File symlinks unavailable")
+    with pytest.raises(ValueError, match="link"):
+        Checkpoint(link)
 
 
 def test_f64_and_content_identity(tmp_path):

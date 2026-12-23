@@ -16,25 +16,21 @@ JOB_TOOLS = {"job_catalog", "job_start", "job_status", "job_cancel", "job_list"}
 
 
 @asynccontextmanager
-async def connect(root, work, *, jobs=False, gpu=False):
+async def connect(work):
     args = [
         "-m",
         "weightlab.server",
-        "--checkpoint",
-        str(root),
+        "--jobs-dir",
+        str(work / "jobs"),
         "--db",
         str(work / "lab.sqlite"),
     ]
-    if jobs:
-        args.extend(["--jobs-dir", str(work / "jobs")])
-    if gpu:
-        args.append("--gpu-jobs")
     params = StdioServerParameters(
         command=sys.executable,
         args=args,
         cwd=Path(__file__).resolve().parents[1],
         env={"PYTHONPATH": os.environ["PYTHONPATH"]}
-        if gpu and "PYTHONPATH" in os.environ
+        if "PYTHONPATH" in os.environ
         else None,
     )
     with (work / "server.log").open("a", encoding="utf-8") as log:
@@ -48,11 +44,9 @@ async def connect(root, work, *, jobs=False, gpu=False):
             names = {tool.name for tool in (await session.list_tools()).tools}
             if "checkpoint_summary" not in names:
                 raise RuntimeError("WeightLab checkpoint tools missing")
-            unexpected = JOB_TOOLS - names if jobs else JOB_TOOLS & names
+            unexpected = JOB_TOOLS - names
             if unexpected:
-                raise RuntimeError(
-                    f"Unexpected job discovery (jobs={jobs}): {unexpected}"
-                )
+                raise RuntimeError(f"Unexpected job discovery: {unexpected}")
             yield session
 
 
@@ -65,12 +59,14 @@ async def call(session, name, **args):
 
 async def reject(session, name, **args):
     reply = await session.call_tool(name, args)
-    if not reply.isError:
+    if reply.isError or reply.structuredContent.get("supported") is not False:
         raise RuntimeError(f"{name} unexpectedly accepted {args}")
 
 
-async def run_job(session, kind, options, *, cancel=False):
-    started = await call(session, "job_start", kind=kind, options=options)
+async def run_job(session, root, kind, options, *, cancel=False):
+    started = await call(
+        session, "job_start", target_path=str(root), kind=kind, options=options
+    )
     job_id = started["job_id"]
     if not job_id or started["status"] != "running":
         raise RuntimeError(f"Unexpected start: {started}")
@@ -108,22 +104,28 @@ async def check(root, work, gpu=False):
     if work.is_relative_to(root):
         raise ValueError("--work must be outside the checkpoint directory")
     work.mkdir(parents=True, exist_ok=True)
-    async with connect(root, work) as session:
-        await reject(session, "job_catalog")
-    print("Default server: jobs disabled", flush=True)
-    async with connect(root, work, jobs=True, gpu=gpu) as session:
-        if not await call(session, "job_catalog"):
-            raise RuntimeError("Empty job catalog")
+    async with connect(work) as session:
+        catalog = await call(session, "job_catalog", target_path=str(root))
         await reject(session, "job_status", job_id="0" * 32)
-        await reject(session, "job_start", kind="router", options={"count": -1})
-        if not gpu:
-            await reject(session, "job_start", kind="contextual", options={})
-        print("Job tools discovered; invalid requests rejected", flush=True)
-        router = await run_job(session, "router", {"count": 4})
-        cancelled = await run_job(session, "router", {"count": 4}, cancel=True)
+        await reject(
+            session,
+            "job_start",
+            target_path=str(root),
+            kind="router",
+            options={"count": -1},
+        )
+        probe = {
+            "layer": catalog["experiments"]["router"]["routed_layers"][0],
+            "expert": 0,
+            "factor": 0.9,
+        }
+        router = await run_job(session, root, "router", dict(probe, count=4))
+        cancelled = await run_job(
+            session, root, "router", dict(probe, count=4), cancel=True
+        )
         expected = {router: "completed", cancelled: "cancelled"}
         if gpu:
-            contextual = await run_job(session, "contextual", {})
+            contextual = await run_job(session, root, "contextual", probe)
             expected[contextual] = "completed"
         jobs = (await call(session, "job_list"))["jobs"]
         states = {job["job_id"]: job["status"] for job in jobs}

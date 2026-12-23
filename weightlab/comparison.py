@@ -125,7 +125,7 @@ def compare_layers(
 ):
     """Page the sorted union of matching tensor names. Pool only complete pairs."""
     if reference is None:
-        raise ValueError("configure --reference to compare checkpoints")
+        raise ValueError("supply reference_path to compare checkpoints")
     _integer(limit, 1, 100, "limit")
     _integer(offset, 0, 2**63 - 1, "offset")
     needle = query.casefold()
@@ -237,7 +237,7 @@ def quantization_error(
 ):
     """Rank non-overlapping decoded blocks by RMSE, including partial edges."""
     if reference is None:
-        raise ValueError("configure --reference for quantization analysis")
+        raise ValueError("supply reference_path for quantization analysis")
     _integer(top, 1, 64, "top")
     other = name if reference_name is None else reference_name
     a, b = base.tensors.get(name), reference.tensors.get(other)

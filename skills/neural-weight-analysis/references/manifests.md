@@ -1,6 +1,6 @@
 # Track a paired evaluation
 
-Start the server with `--evaluation`. Only save records when explicitly requested. For an unsaved comparison, use `paired_evaluation`. The example grades below are synthetic.
+Add the same top-level `target_path` to each record call below. Only save records when explicitly requested. For an unsaved comparison, use `paired_evaluation`. The example grades below are synthetic.
 
 ## 1. Save the plan
 
@@ -19,7 +19,7 @@ Call `save_manifest` with these arguments **before** grading:
 }
 ```
 
-Use either a description of an external `intervention` or a saved `patch` ID, never both. For a patch, the server replays the recipe against the configured base before saving the plan, accepting grades and exporting. Precision here describes inference; edit precision is in the recipe. Use stable revisions, an integer seed from 0 through 2^53−1, and 1–4,096 distinct opaque item IDs (at most 64 characters each). The split is `calibration`, `development` or `test`. Set `trials` to the total number of prespecified comparisons. Use separate plans and untouched items for confirmation after selection.
+Use either a description of an external `intervention` or a saved `patch` ID, never both. For a patch, the server replays the recipe against the requested target before saving the plan, accepting grades and exporting. Precision here describes inference; edit precision is in the recipe. Use stable revisions, an integer seed from 0 through 2^53−1, and 1–4,096 distinct opaque item IDs (at most 64 characters each). The split is `calibration`, `development` or `test`. Set `trials` to the total number of prespecified comparisons. Use separate plans and untouched items for confirmation after selection.
 
 The returned `manifest_id` binds all declared fields, including item order, to the current checkpoint identity (metadata, filenames, sizes, timestamps and headers). To verify **all file contents**, set `checkpoint_sha256` to the `content_sha256` from `checkpoint_digest`. This opts into an expensive full read on each operation. If relevant, record the `experiment_id` from `random_control_distribution` as `control_experiment_id`. This is a caller-declared reference, not a stored control set or proof of correspondence. Keep the original control request and results separately.
 

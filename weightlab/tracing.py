@@ -285,7 +285,7 @@ def _layerwise(
 
 def _tensor(captures, name):
     if captures is None:
-        raise ValueError("Configure --captures to trace named tensors")
+        raise ValueError("Supply captures_path to trace named tensors")
     tensor = captures.tensors.get(name)
     if not name.strip() or name in {".", ".."} or tensor is None:
         raise ValueError(f"Unknown capture tensor: {name}")
@@ -326,69 +326,66 @@ def _load(captures, **names):
     return arrays, {"capture_checkpoint": captures.identity, "provenance": provenance}
 
 
-def register(server, captures, annotations):
-    """Expose both tools even when no capture directory is configured."""
+@validate_call
+def capture_representation_invariance(
+    lab,
+    blocks: Blocks,
+    item_ids: Names,
+    clean: CaptureName,
+    variant: CaptureName,
+    clean_margins: Vector,
+    variant_margins: Vector,
+    transformation: Name,
+) -> dict[str, object]:
+    """Compare two named captures_path state tensors [blocks, items, features] against inline final semantic margins. Supply tensor names, not paths."""
+    captures = lab.captures
+    _state_width(captures, blocks, item_ids, clean, variant)
+    delta = _final_delta(item_ids, clean_margins, variant_margins)
+    arrays, source = _load(captures, clean=clean, variant=variant)
+    return (
+        _invariance(blocks, arrays["clean"], arrays["variant"], delta, transformation)
+        | source
+    )
 
-    @validate_call
-    def capture_representation_invariance(
-        blocks: Blocks,
-        item_ids: Names,
-        clean: CaptureName,
-        variant: CaptureName,
-        clean_margins: Vector,
-        variant_margins: Vector,
-        transformation: Name,
-    ) -> dict[str, object]:
-        """Compare two named --captures state tensors [blocks, items, features] against inline final semantic margins. Supply tensor names, not paths."""
-        _state_width(captures, blocks, item_ids, clean, variant)
-        delta = _final_delta(item_ids, clean_margins, variant_margins)
-        arrays, source = _load(captures, clean=clean, variant=variant)
-        return (
-            _invariance(
-                blocks, arrays["clean"], arrays["variant"], delta, transformation
-            )
-            | source
+
+@validate_call
+def capture_layerwise_semantic_margin(
+    lab,
+    blocks: Blocks,
+    item_ids: Names,
+    clean: CaptureName,
+    variant: CaptureName,
+    head: CaptureName,
+    correct: Names,
+    clean_order: Mappings,
+    variant_order: Mappings,
+    normalization: Normalization,
+    epsilon: Epsilon = 1e-5,
+    norm_weight: Vector | None = None,
+    norm_bias: Vector | None = None,
+    head_bias: Vector | None = None,
+) -> dict[str, object]:
+    """Trace named captures_path residuals [blocks, items, features] using a named head [candidates, features]. Supply tensor names, semantic orders and inline affine parameters."""
+    captures = lab.captures
+    width = _state_width(captures, blocks, item_ids, clean, variant)
+    shape = _tensor(captures, head).shape
+    if len(shape) != 2 or not 2 <= shape[0] <= 32 or shape[1] != width:
+        raise ValueError("Expected head shape [2 to 32 candidates, features]")
+    _check_affine(width, shape[0], norm_weight, norm_bias, head_bias)
+    indices = _targets(correct, clean_order, variant_order, len(item_ids), shape[0])
+    arrays, source = _load(captures, clean=clean, variant=variant, head=head)
+    return (
+        _layerwise(
+            blocks,
+            arrays["clean"],
+            arrays["variant"],
+            indices,
+            arrays["head"],
+            normalization,
+            epsilon,
+            norm_weight,
+            norm_bias,
+            head_bias,
         )
-
-    @validate_call
-    def capture_layerwise_semantic_margin(
-        blocks: Blocks,
-        item_ids: Names,
-        clean: CaptureName,
-        variant: CaptureName,
-        head: CaptureName,
-        correct: Names,
-        clean_order: Mappings,
-        variant_order: Mappings,
-        normalization: Normalization,
-        epsilon: Epsilon = 1e-5,
-        norm_weight: Vector | None = None,
-        norm_bias: Vector | None = None,
-        head_bias: Vector | None = None,
-    ) -> dict[str, object]:
-        """Trace named --captures residuals [blocks, items, features] using a named head [candidates, features]. Supply tensor names, semantic orders and inline affine parameters."""
-        width = _state_width(captures, blocks, item_ids, clean, variant)
-        shape = _tensor(captures, head).shape
-        if len(shape) != 2 or not 2 <= shape[0] <= 32 or shape[1] != width:
-            raise ValueError("Expected head shape [2 to 32 candidates, features]")
-        _check_affine(width, shape[0], norm_weight, norm_bias, head_bias)
-        indices = _targets(correct, clean_order, variant_order, len(item_ids), shape[0])
-        arrays, source = _load(captures, clean=clean, variant=variant, head=head)
-        return (
-            _layerwise(
-                blocks,
-                arrays["clean"],
-                arrays["variant"],
-                indices,
-                arrays["head"],
-                normalization,
-                epsilon,
-                norm_weight,
-                norm_bias,
-                head_bias,
-            )
-            | source
-        )
-
-    server.add_tool(capture_representation_invariance, annotations=annotations)
-    server.add_tool(capture_layerwise_semantic_margin, annotations=annotations)
+        | source
+    )

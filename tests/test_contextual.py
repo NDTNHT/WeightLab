@@ -27,7 +27,7 @@ def test_reject(bad):
 
 def test_matching():
     norms = np.array([3.0, 4.0, 2.0, 0.1])
-    pairs = match(norms, [7, 6, 10, 7], 0)
+    pairs = match(norms, [7, 6, 10, 7], 0, 0.9)
     assert [i for i, _ in pairs] == [1, 2]
     for i, factor in pairs:
         assert norms[i] * (1 - factor) == pytest.approx(0.3)

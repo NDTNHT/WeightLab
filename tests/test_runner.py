@@ -26,6 +26,7 @@ def args(tmp_path):
         "embedding": "emb",
         "tokens": [0, 1],
         "controls": 2,
+        "expert": 0,
         "top_k": 1,
         "factor": 0.25,
     }

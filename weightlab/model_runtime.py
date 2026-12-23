@@ -5,7 +5,9 @@ import time
 from contextlib import ExitStack
 
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from safetensors.torch import load_file
+from transformers import AutoConfig, AutoTokenizer
+from transformers.models.auto.modeling_auto import MODEL_FOR_CAUSAL_LM_MAPPING
 
 from .adapters import adapter
 from .block_replay import temporary_edit
@@ -47,16 +49,22 @@ class Runtime:
                 raise ValueError("Use a self-contained local checkpoint")
         self.tok = AutoTokenizer.from_pretrained(str(cp.root), **local)
         self.labels = _labels(self.tok)
-        dtype = options.dtype
-        if dtype == "auto" and self.device.type == "cpu":
-            dtype = "float32"
-        self.model, info = AutoModelForCausalLM.from_pretrained(
-            str(cp.root),
+        config = AutoConfig.for_model(**cp.config)
+        weights = {}
+        for filename in sorted({tensor.file for tensor in cp.tensors.values()}):
+            weights.update(load_file(str(cp._path(filename)), device="cpu"))
+        if weights.keys() != cp.tensors.keys():
+            raise ValueError("Loaded weights disagree with checkpoint inventory")
+        model_cls = MODEL_FOR_CAUSAL_LM_MAPPING[type(config)]
+        self.model, info = model_cls.from_pretrained(
+            None,
+            config=config,
+            state_dict=weights,
             use_safetensors=True,
             output_loading_info=True,
-            dtype=dtype,
+            dtype=options.dtype,
             attn_implementation="eager",
-            **local,
+            local_files_only=True,
         )
         for key in ("missing_keys", "unexpected_keys", "mismatched_keys", "error_msgs"):
             if info.get(key):
@@ -88,7 +96,7 @@ class Runtime:
                     self.tok.pad_token_id,
                     self.tok.eos_token_id,
                     self.tok.bos_token_id,
-                    0,
+                    getattr(self.model.config, "pad_token_id", None),
                 )
                 if v is not None and 0 <= v < self.vocab
             ),
@@ -115,6 +123,8 @@ class Runtime:
         width = max(max(map(len, seqs)), self.options.pad_to or 0)
         if width > self.limit:
             raise ValueError("Padding exceeds context window")
+        if self.pad is None and any(len(seq) < width for seq in seqs):
+            raise ValueError("Padded batches require a valid pad, EOS or BOS token")
         ids = torch.tensor(
             [s + [self.pad] * (width - len(s)) for s in seqs], device=self.device
         )

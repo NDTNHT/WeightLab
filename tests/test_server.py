@@ -19,9 +19,8 @@ PREFIX = "model.layers.0.mlp.experts."
 GATE = {"name": PREFIX + "gate_proj.weight", "expert": 0}
 
 
-@pytest.mark.parametrize("evaluation", [False, True])
 @pytest.mark.parametrize("transport", ["stdio", "inprocess"])
-def test_tool_suite(tmp_path, evaluation, transport):
+def test_tool_suite(tmp_path, transport):
     root = tmp_path / "demo"
     create(root)
     captured = tmp_path / "captures"
@@ -42,22 +41,29 @@ def test_tool_suite(tmp_path, evaluation, transport):
             *(["-I"] if sys.flags.isolated else []),
             "-m",
             "weightlab.server",
-            "--checkpoint",
-            str(root),
             "--db",
             str(db),
-            "--captures",
-            str(captured),
-            "--reference",
-            str(root),
-            *(["--evaluation"] if evaluation else []),
         ],
     )
     original = (root / "model.safetensors").read_bytes()
 
     async def exercise(names, call):
         async def invoke(name, /, **kwargs):
+            kwargs.update(target_path=str(root))
+            if name not in optional - {
+                "capture_layerwise_semantic_margin",
+                "capture_representation_invariance",
+                "save_manifest",
+                "save_outcomes",
+                "export_experiment",
+            } and name not in {
+                "activation_summary",
+                "activation_contrast",
+                "routing_summary",
+            }:
+                kwargs.update(reference_path=str(root), captures_path=str(captured))
             result = await call(name, kwargs)
+            assert result.get("supported") is not False, (name, result)
             json.dumps(result, allow_nan=False)
             names.discard(name)
             return result
@@ -84,8 +90,8 @@ def test_tool_suite(tmp_path, evaluation, transport):
             "rank_candidates",
             "paired_evaluation",
         }
-        assert len(names) == (41 if evaluation else 24)
-        assert names & optional == (optional if evaluation else set())
+        assert len(names) == 47
+        assert names >= optional
 
         assert (await invoke("checkpoint_summary"))["tensors"] == 4
         assert len((await invoke("checkpoint_digest"))["content_sha256"]) == 64
@@ -152,108 +158,107 @@ def test_tool_suite(tmp_path, evaluation, transport):
         await invoke("activation_summary", activations=[[1, 0]])
         await invoke("activation_contrast", observed=[[1], [2]], reference=[[0], [0]])
         await invoke("routing_summary", probabilities=[[0.8, 0.2]], k=1)
-        if evaluation:
-            manifest = await invoke(
-                "save_manifest",
-                manifest={
-                    "patch": patch,
-                    "model_revision": "v1",
-                    "tokenizer_revision": "t1",
-                    "dataset": "math",
-                    "dataset_revision": "v2",
-                    "split": "test",
-                    "seed": 10,
-                    "precision": "fp32",
-                    "grading_rule": "exact",
-                    "item_ids": ["q1"],
-                },
-            )
-            saved = await invoke(
-                "save_outcomes",
-                manifest_id=manifest["manifest_id"],
-                grades={"q1": {"baseline": False, "edited": True}},
-            )
-            bundle = await invoke(
-                "export_experiment",
-                manifest_id=manifest["manifest_id"],
-                outcome_id=saved["outcome_id"],
-            )
-            assert bundle["patch_recipe"]["target"]["name"] == GATE["name"]
-            assert bundle["outcomes"]["summary"]["repaired"] == 1
-            traces = {
-                "blocks": [4, 9],
-                "item_ids": ["q"],
-                "clean": "trace.clean",
-                "variant": "trace.variant",
-            }
-            shift = await invoke(
-                "capture_representation_invariance",
-                **traces,
-                clean_margins=[1],
-                variant_margins=[-1],
-                transformation="rotation",
-            )
-            assert shift["mean_final_margin_delta"] == -2
-            margin = await invoke(
-                "capture_layerwise_semantic_margin",
-                **traces,
-                head="trace.head",
-                correct=["red"],
-                clean_order=[["red", "blue"]],
-                variant_order=[["blue", "red"]],
-                normalization="rmsnorm",
-            )
-            assert margin["layers"][1]["lost_lead"] == 1
-            assert shift["capture_checkpoint"] == margin["capture_checkpoint"]
-            for name, arguments in examples.items():
-                report = await invoke(name, **arguments)
-                assert report
-                if name == "counterfactual_patch":
-                    assert report["net_restoration_rate"] == 1
-                    assert report["identity_decision_flips"] == 0
-                if name == "expert_causal_contribution":
-                    (pair,) = report["matched_conditions"]
-                    assert (
-                        pair["effects"]["baseline_minus_weakened"]["helpful_to_harmful"]
-                        == 1
-                    )
-                if name == "semantic_answer_consistency":
-                    guide = (guides / "semantic.md").read_text(encoding="utf-8")
-                    (example,) = re.findall(r"```jsonc\s+(.*?)```", guide, re.DOTALL)
-                    graded = await invoke(name, items=[json.loads(example)])
-                    assert graded["mean_item_accuracy"] == 1
-                    assert graded["mean_pair_agreement"] == 0
-                if name == "random_control_distribution":
-                    compared = await invoke(
-                        name,
-                        **arguments,
-                        experiment_id=report["experiment_id"],
-                        target_outcome=1,
-                        control_outcomes={c["id"]: 0 for c in report["controls"]},
-                    )
-                    assert compared["comparison"]["empirical_upper_tail"] == 0
-                    assert compared["comparison"]["empirical_lower_tail"] == 1
-            await invoke("behavioral_contrast", success=[[1], [2]], failure=[[0], [0]])
-            x, y = [True, False], [True, True]
-            scores = await invoke(
-                "paired_evaluation", baseline=x, edited=y, split="development"
-            )
-            assert scores["repaired"] == 1
-            await invoke(
-                "expert_interaction",
-                baseline=x,
-                a=x,
-                b=y,
-                both=y,
-                split="development",
-            )
-            await invoke(
-                "rank_candidates",
-                baseline=x,
-                candidates={"a": y},
-                domains=["math", "logic"],
-                split="development",
-            )
+        manifest = await invoke(
+            "save_manifest",
+            manifest={
+                "patch": patch,
+                "model_revision": "v1",
+                "tokenizer_revision": "t1",
+                "dataset": "math",
+                "dataset_revision": "v2",
+                "split": "test",
+                "seed": 10,
+                "precision": "fp32",
+                "grading_rule": "exact",
+                "item_ids": ["q1"],
+            },
+        )
+        saved = await invoke(
+            "save_outcomes",
+            manifest_id=manifest["manifest_id"],
+            grades={"q1": {"baseline": False, "edited": True}},
+        )
+        bundle = await invoke(
+            "export_experiment",
+            manifest_id=manifest["manifest_id"],
+            outcome_id=saved["outcome_id"],
+        )
+        assert bundle["patch_recipe"]["target"]["name"] == GATE["name"]
+        assert bundle["outcomes"]["summary"]["repaired"] == 1
+        traces = {
+            "blocks": [4, 9],
+            "item_ids": ["q"],
+            "clean": "trace.clean",
+            "variant": "trace.variant",
+        }
+        shift = await invoke(
+            "capture_representation_invariance",
+            **traces,
+            clean_margins=[1],
+            variant_margins=[-1],
+            transformation="rotation",
+        )
+        assert shift["mean_final_margin_delta"] == -2
+        margin = await invoke(
+            "capture_layerwise_semantic_margin",
+            **traces,
+            head="trace.head",
+            correct=["red"],
+            clean_order=[["red", "blue"]],
+            variant_order=[["blue", "red"]],
+            normalization="rmsnorm",
+        )
+        assert margin["layers"][1]["lost_lead"] == 1
+        assert shift["capture_checkpoint"] == margin["capture_checkpoint"]
+        for name, arguments in examples.items():
+            report = await invoke(name, **arguments)
+            assert report
+            if name == "counterfactual_patch":
+                assert report["net_restoration_rate"] == 1
+                assert report["identity_decision_flips"] == 0
+            if name == "expert_causal_contribution":
+                (pair,) = report["matched_conditions"]
+                assert (
+                    pair["effects"]["baseline_minus_weakened"]["helpful_to_harmful"]
+                    == 1
+                )
+            if name == "semantic_answer_consistency":
+                guide = (guides / "semantic.md").read_text(encoding="utf-8")
+                (example,) = re.findall(r"```jsonc\s+(.*?)```", guide, re.DOTALL)
+                graded = await invoke(name, items=[json.loads(example)])
+                assert graded["mean_item_accuracy"] == 1
+                assert graded["mean_pair_agreement"] == 0
+            if name == "random_control_distribution":
+                compared = await invoke(
+                    name,
+                    **arguments,
+                    experiment_id=report["experiment_id"],
+                    target_outcome=1,
+                    control_outcomes={c["id"]: 0 for c in report["controls"]},
+                )
+                assert compared["comparison"]["empirical_upper_tail"] == 0
+                assert compared["comparison"]["empirical_lower_tail"] == 1
+        await invoke("behavioral_contrast", success=[[1], [2]], failure=[[0], [0]])
+        x, y = [True, False], [True, True]
+        scores = await invoke(
+            "paired_evaluation", baseline=x, edited=y, split="development"
+        )
+        assert scores["repaired"] == 1
+        await invoke(
+            "expert_interaction",
+            baseline=x,
+            a=x,
+            b=y,
+            both=y,
+            split="development",
+        )
+        await invoke(
+            "rank_candidates",
+            baseline=x,
+            candidates={"a": y},
+            domains=["math", "logic"],
+            split="development",
+        )
         record = await invoke(
             "save_evidence",
             level="storage",
@@ -264,7 +269,14 @@ def test_tool_suite(tmp_path, evaluation, transport):
         await invoke("read_record", record_id=record["id"])
         comparison = await invoke("compare_records", record_ids=[patch, record["id"]])
         assert not comparison["records"][1]["comparable"]
-        assert not names
+        assert names == {
+            "job_status",
+            "job_start",
+            "job_catalog",
+            "job_cancel",
+            "job_list",
+            "block_replay",
+        }
         return patch
 
     async def run_stdio():
@@ -283,16 +295,16 @@ def test_tool_suite(tmp_path, evaluation, transport):
             return await exercise(names, call)
 
     async def run_local():
-        server = build(
-            Lab(Checkpoint(root), db, Checkpoint(root)),
-            Checkpoint(captured),
-            evaluation=evaluation,
-        )
+        server = build(db=db)
         tools = await server.list_tools()
         assert {t.name for t in tools if not t.annotations.readOnlyHint} == {
             "propose_patch",
             "save_evidence",
-            *(["save_manifest", "save_outcomes"] if evaluation else []),
+            "save_manifest",
+            "save_outcomes",
+            "job_start",
+            "job_cancel",
+            "block_replay",
         }
 
         async def call(name, kwargs):
@@ -333,3 +345,37 @@ def test_budget(args):
     with pytest.raises(ValueError, match="exceeds"):
         transform(a, edit, Limits(changed=0))
     np.testing.assert_array_equal(a, np.diag([2.0, 1.0]))
+
+
+def test_switch_targets(tmp_path):
+    first = tmp_path / "first"
+    create(first)
+    other = tmp_path / "single.safetensors"
+    save_file({"x": np.eye(2)}, other)
+    server = build(db=tmp_path / "db", jobs_dir=tmp_path / "jobs")
+
+    async def check():
+        async def call(name, **args):
+            return (await server.call_tool(name, args))[1]
+
+        async def summary(path):
+            return await call("checkpoint_summary", target_path=str(path))
+
+        assert (await summary(first))["tensors"] == 4
+        assert (await summary(other))["tensors"] == 1
+        assert (await summary(first))["tensors"] == 4
+        for name, args in (
+            ("job_start", {"kind": "router", "target_path": str(other)}),
+            ("job_catalog", {}),
+            ("block_replay", {"target_path": str(other), "plan": {}}),
+        ):
+            report = await call(name, **args)
+            assert (
+                report["supported"] is False
+                and report["missing_requirements"]
+                and report["unsupported_reason"]
+            )
+        assert not (tmp_path / "jobs").exists()
+        assert not (tmp_path / "db").exists()
+
+    asyncio.run(check())

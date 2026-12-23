@@ -127,18 +127,14 @@ def test_invalid_options(params):
                 "tensor": "mlp.gate.weight",
                 **params,
             },
-            True,
         )
 
 
-def test_preflight_and_authorization(tmp_path):
-    prefix = "model.language_model.layers."
+def test_preflight(tmp_path):
+    prefix = "model.layers."
     cp = SimpleNamespace(
         identity="arbitrary",
-        config={
-            "model_type": "qwen4_moe",
-            "text_config": {"num_hidden_layers": 14, "ple_layer_ids": [2]},
-        },
+        config={"model_type": "llama", "num_hidden_layers": 14},
         root=tmp_path / "model",
         tensors={
             f"{prefix}{i}.mlp.gate.weight": SimpleNamespace(
@@ -147,13 +143,11 @@ def test_preflight_and_authorization(tmp_path):
             for i in range(14)
         },
     )
-    m = Jobs(cp, tmp_path / "jobs", gpu=True)
-    info = m.catalog()["experiments"]["block_replay"]
-    assert (
-        info["block_range"] == [0, 13]
-        and info["options"]["properties"]["block"]["maximum"] == 13
-    )
-    assert ReplayPlan.model_validate(info["example"]).preflight(cp) == 14
+    from weightlab.block_replay import replay_catalog
+
+    info = replay_catalog(cp, "replay")
+    assert info["block_range"] == [0, 13]
+    assert info["options"]["properties"]["block"]["maximum"] == 13
     opt = {
         "block": 13,
         "tensor": "mlp.gate.weight",
@@ -161,8 +155,6 @@ def test_preflight_and_authorization(tmp_path):
         "value": 0.9,
     }
     ReplayPlan.model_validate(opt).preflight(cp)
-    with pytest.raises(ValueError, match="disabled"):
-        parse_options({"kind": "block_replay", **opt}, False)
     for invalid in (
         {"bounds": [[0, 5]]},
         {"bounds": [[0, 257], [0, 1]]},
@@ -170,18 +162,11 @@ def test_preflight_and_authorization(tmp_path):
         {"tensor": "lm_head.weight"},
     ):
         with pytest.raises(ValueError):
-            m.start("block_replay", {**opt, **invalid})
-    assert not m.listing()["jobs"]
+            ReplayPlan.model_validate({**opt, **invalid}).preflight(cp)
     with pytest.raises(ValueError, match="4,000,000"):
         ReplayPlan(block=1, tensor="mlp.experts.down_proj", value=0.1).selection(
             (256, 2048, 512)
         )
-    cp.identity = "another"
-    assert m.catalog()["experiments"]["block_replay"]["enabled"]
-    del cp.config["model_type"]
-    assert not m.catalog()["experiments"]["block_replay"]["enabled"]
-    with pytest.raises(ValueError, match="model_type"):
-        m.start("block_replay", opt)
 
 
 @pytest.mark.parametrize("n", [1, 4, 32, 40, 64, 80])
@@ -201,10 +186,11 @@ def test_dynamic_depth(n):
         )
         == n
     )
-    config["model_type"] = "qwen4_moe"
-    config["text_config"]["ple_layer_ids"] = [1]
+    config["model_type"] = "llama"
     cp = SimpleNamespace(
-        identity="arbitrary", config=config, tensors=dict.fromkeys(names)
+        identity="arbitrary",
+        config=config,
+        tensors=dict.fromkeys(names, SimpleNamespace(shape=(8, 8), dtype="F32")),
     )
     assert ReplayPlan(block=n - 1, operation="residual", value=1).preflight(cp) == n
     with pytest.raises(ValueError, match="decoder block"):
@@ -235,10 +221,8 @@ def test_no_decoder_on_malformed_text(tmp_path):
         config={"text_config": []},
         tensors={},
     )
-    catalog = Jobs(cp, tmp_path / "jobs", gpu=True).catalog()["experiments"][
-        "block_replay"
-    ]
-    assert not catalog["enabled"] and "reason" in catalog
+    catalog = Jobs(tmp_path / "jobs").catalog(cp)["experiments"]["block_replay"]
+    assert not catalog["enabled"] and catalog["missing_requirements"]
 
 
 def test_multimodal_decoder_priority():
@@ -260,5 +244,36 @@ def test_replay_depth_is_not_a_client_option():
                 "operation": "residual",
                 "depth": 41,
             },
-            True,
         )
+
+
+def test_streamed_signature():
+    from weightlab.adapters import adapter
+
+    matrix = SimpleNamespace(shape=(3, 6), dtype="F32")
+    prefix = "model.language_model."
+    cp = SimpleNamespace(
+        config={
+            "model_type": "qwen4_moe",
+            "text_config": {
+                "num_hidden_layers": 1,
+                "ple_layer_ids": [1],
+                "vocab_size": 3,
+                "hidden_size": 6,
+            },
+        },
+        tensors={
+            prefix + "embed_tokens.weight": matrix,
+            "lm_head.weight": matrix,
+            prefix + "layers.0.mlp.gate.weight": matrix,
+        },
+    )
+    with pytest.raises(ValueError, match="PLE"):
+        adapter(cp)
+    cp.tensors[prefix + "layers.0.ple.ple_embedding.ngram_embedding.shard_0.weight"] = (
+        matrix
+    )
+    assert adapter(cp) == ("qwen4_stream", "model.language_model.layers", 1)
+    cp.config["text_config"]["hidden_size"] = 9
+    with pytest.raises(ValueError, match="shapes"):
+        adapter(cp)

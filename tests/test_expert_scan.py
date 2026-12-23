@@ -72,7 +72,7 @@ def test_roundtrip(model):
         len(list(csv.DictReader((out / "experts.csv").read_text().splitlines()))) == 3
     )
     with pytest.raises(ValueError):
-        scan(root, out, count=1)
+        scan(root, out, count=1, factor=0.9)
 
 
 @pytest.mark.parametrize("bad", ["nested", "shape", "nan", "window"])
@@ -87,7 +87,7 @@ def test_invalid(model, bad):
         data[name][0, 0, 0] = np.nan
     save_file(data, str(root / "model.safetensors"))
     with pytest.raises(ValueError):
-        scan(root, out, count=2 if bad == "window" else 1)
+        scan(root, out, count=2 if bad == "window" else 1, factor=0.9)
     assert not out.exists()
 
 
@@ -100,4 +100,4 @@ def test_flat_text_stack(model):
         },
         str(root / "model.safetensors"),
     )
-    assert scan(root, out, count=1)["positions"] == 3
+    assert scan(root, out, count=1, factor=0.9)["positions"] == 3

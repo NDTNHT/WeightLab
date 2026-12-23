@@ -345,7 +345,7 @@ class Lab:
     def read(self, m, raw=False):
         model = self.models[m.source]
         if model is None:
-            raise ValueError("start with --reference to use a reference checkpoint")
+            raise ValueError("supply reference_path to use a reference checkpoint")
         if raw and m.patch:
             raise ValueError("An overlay has no stored representation")
         a = model.read(

@@ -19,44 +19,40 @@ class _Scan(_Options):
     kind: Literal["scan"]
     start: int = Field(default=0, ge=0, le=1_000_000)
     count: int | None = Field(default=None, ge=1, le=MAX_PROBE_ROWS)
-    factor: float = Field(default=0.9, ge=0, lt=1)
+    factor: float = Field(ge=0, lt=1)
+    top_k: int | None = Field(default=None, ge=1, lt=MAX_EXPERTS)
 
 
 class _Router(_Scan):
     kind: Literal["router"]
     count: int | None = Field(default=None, ge=1, le=MAX_PROBE_ROWS)
-    layer: int | None = Field(default=None, ge=0, lt=2**31)
-    expert: int = Field(default=0, ge=0, lt=MAX_EXPERTS)
+    layer: int = Field(ge=0, lt=2**31)
+    expert: int = Field(ge=0, lt=MAX_EXPERTS)
     seed: int = Field(default=42, ge=0, lt=2**32)
     controls: int | None = Field(default=None, ge=1, le=32)
-    top_k: int | None = Field(default=None, ge=1, lt=MAX_EXPERTS)
 
 
 class _Functional(_Scan):
     kind: Literal["functional"]
     start: int | None = Field(default=None, ge=0, le=1_000_000)
     count: int | None = Field(default=None, ge=1, le=MAX_PROBE_ROWS)
-    expert: int = Field(default=0, ge=0, lt=MAX_EXPERTS)
-    factor: float = Field(default=0.9, ge=0, le=1)
+    expert: int = Field(ge=0, lt=MAX_EXPERTS)
+    factor: float = Field(ge=0, le=1)
     controls: int | None = Field(default=None, ge=1, le=16)
-    layers: list[int] | None = Field(
-        default=None, min_length=1, max_length=MAX_REPLAY_LAYERS
-    )
+    layers: list[int] = Field(min_length=1, max_length=MAX_REPLAY_LAYERS)
 
     @field_validator("layers")
     @classmethod
     def check_layers(cls, layers):
-        if layers is None:
-            return None
         if len(set(layers)) != len(layers) or not all(0 <= i < 2**31 for i in layers):
             raise ValueError("Expected distinct layer indices within the decoder")
         return layers
 
 
-class _GPU(_Options):
-    layer: int | None = Field(default=None, ge=0)
+class _Study(_Options):
+    layer: int = Field(ge=0)
     expert: int | None = Field(default=None, ge=0, lt=MAX_EXPERTS)
-    factor: float | None = Field(default=None, ge=0, lt=1)
+    factor: float = Field(ge=0, lt=1)
     pilot_count: int | None = Field(default=None, ge=1, le=MAX_PROBE_ROWS)
     capture_layers: list[int] | None = Field(default=None, max_length=MAX_REPLAY_LAYERS)
     bypass_layers: list[int] | None = Field(default=None, max_length=MAX_REPLAY_LAYERS)
@@ -86,15 +82,16 @@ def study_fields(kind, backend=None):
     return fields
 
 
-def parse_options(options: dict, allow_gpu: bool) -> dict:
+PROBES = {"router": _Router, "scan": _Scan, "functional": _Functional}
+
+
+def parse_options(options: dict) -> dict:
     """Normalize only the requested runner's fields; paths are never options."""
     valid = isinstance(options, dict) and isinstance(options.get("kind"), str)
     if not valid:
         raise ValueError("Expected job options with a kind")
     kind = options["kind"]
     if kind == "block_replay":
-        if allow_gpu is not True:
-            raise ValueError("GPU jobs disabled")
         from .block_replay import ReplayPlan
 
         plan = ReplayPlan.model_validate(
@@ -102,12 +99,10 @@ def parse_options(options: dict, allow_gpu: bool) -> dict:
         )
         return {"kind": kind, **plan.model_dump(exclude_none=True)}
     if kind in ("contextual", "confirm", "reliability"):
-        if allow_gpu is not True:
-            raise ValueError("GPU jobs are disabled")
         if options.keys() - study_fields(kind) - {"kind"}:
             raise ValueError("Unsupported option for this study")
-        return _GPU.model_validate(options).model_dump(exclude_none=True)
-    model = {"router": _Router, "scan": _Scan, "functional": _Functional}.get(kind)
+        return _Study.model_validate(options).model_dump(exclude_none=True)
+    model = PROBES.get(kind)
     if model is None:
         raise ValueError("Unknown job kind")
     return model.model_validate(options).model_dump()
@@ -117,7 +112,7 @@ def _fields(record, *names):
     return {name: record[name] for name in names}
 
 
-def _gpu(kind, root, output, **settings):
+def _forward(kind, root, output, **settings):
     from .adapters import evaluate_study
 
     result = evaluate_study(root, output, kind, **settings)
@@ -178,14 +173,12 @@ def _gpu(kind, root, output, **settings):
 def _run(root, output, captures, kind, **settings):
     if kind == "router":
         from .checkpoint import Checkpoint
-        from .expert_scan import router_layers, router_names
+        from .expert_scan import router_names
         from .runner import replay
 
         cp = Checkpoint(root)
         embedding, prefix = router_names(cp)
         layer = settings.pop("layer")
-        if layer is None:
-            layer = router_layers(cp)[0]
         start = settings.pop("start")
         count = settings.pop("count")
         if count is None:
@@ -255,7 +248,7 @@ def _run(root, output, captures, kind, **settings):
         from .block_replay import evaluate
 
         return evaluate(root, output, **settings)
-    return _gpu(kind, root, output, **settings)
+    return _forward(kind, root, output, **settings)
 
 
 def main(argv=None):
@@ -264,7 +257,7 @@ def main(argv=None):
     args = sys.argv[1:] if argv is None else argv
     if len(args) not in (4, 5):
         raise ValueError("Expected ROOT OUTPUT CHECKPOINT_ID OPTIONS_JSON [CAPTURES]")
-    options = parse_options(json.loads(args[3]), allow_gpu=True)
+    options = parse_options(json.loads(args[3]))
     kind = options["kind"]
     captures = None
     if len(args) == 5:
@@ -301,4 +294,34 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (
+        ImportError,
+        OSError,
+        ValueError,
+        TypeError,
+        RuntimeError,
+        KeyError,
+        IndexError,
+        AttributeError,
+        MemoryError,
+    ) as exc:
+        reason = (
+            str(exc).strip().splitlines()[0][:240]
+            if str(exc).strip()
+            else type(exc).__name__
+        )
+        missing = getattr(exc, "name", None) if isinstance(exc, ImportError) else None
+        print(
+            "UNSUPPORTED "
+            + json.dumps(
+                {
+                    "supported": False,
+                    "unsupported_reason": reason,
+                    "missing_requirements": [missing or reason],
+                }
+            ),
+            flush=True,
+        )
+        raise SystemExit(1) from None
