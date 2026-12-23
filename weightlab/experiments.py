@@ -10,6 +10,7 @@ from typing import Annotated, Literal
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, model_validator
 
+from .checkpoint import MAX_ELEMENTS
 from .precision import Decode, Precision, round_edit
 
 Index = Annotated[int, Field(ge=0, strict=True)]
@@ -57,7 +58,7 @@ class Edit(Spec):
 class Limits(Spec):
     relative_norm: float = Field(default=0.1, ge=0)
     max_abs: float = Field(default=1, ge=0)
-    changed: NonNegativeInt = 4194304
+    changed: NonNegativeInt = MAX_ELEMENTS
 
 
 def digest(a, wide=False):
@@ -116,7 +117,7 @@ def transform(
             raise ValueError("Magnitude exceeds supported edit range")
     delta = y.astype(float) - x
     if precision:
-        # Scale before taking the norm so tiny FP64 changes do not underflow.
+
         def norm64(values):
             peak = float(np.max(np.abs(values)))
             return peak * float(np.linalg.norm(values / peak)) if peak else 0.0
@@ -182,7 +183,6 @@ def _comparison_entry(key, kind, body, created):
         values = _measurements(report)
     else:
         results = body["results"]
-        # Never infer alignment from matching metric names or the base ID alone.
         context = {
             "question": body.get("question"),
             "settings": body.get("settings"),
@@ -220,7 +220,6 @@ class Lab:
         self.db = Path(db).absolute()
 
     def _reader(self):
-        # Quote paths containing '?' or '#' and forbid sqlite from creating a DB.
         return sqlite3.connect(self.db.as_uri() + "?mode=ro", uri=True)
 
     def save(self, kind, body):

@@ -2,6 +2,7 @@
 
 import argparse
 import random
+from collections import Counter
 from math import comb
 from pathlib import Path
 
@@ -126,15 +127,48 @@ ELEMENTS = [
     "Og",
 ]
 DOMAINS = ("math", "logic", "code", "facts")
+ITEMS_PER_DOMAIN = 128
+DEV_PER_DOMAIN = 16
+QUESTIONS_PER_DIRECTION = ITEMS_PER_DOMAIN // 2
 
 
-def bank():
+def _fact_index(i):
+    """Both question directions for an element refer to the same fact."""
+    if i < QUESTIONS_PER_DIRECTION:
+        return i
+    return i + len(ELEMENTS) - ITEMS_PER_DOMAIN
+
+
+def _separate_facts(dev, holdout):
+    counts = Counter(map(_fact_index, dev + holdout))
+    holdout_facts = set(map(_fact_index, holdout))
+    for pos, i in enumerate(dev):
+        if _fact_index(i) not in holdout_facts:
+            continue
+        for other, j in enumerate(holdout):
+            if (i < QUESTIONS_PER_DIRECTION) != (j < QUESTIONS_PER_DIRECTION):
+                continue
+            if counts[_fact_index(j)] == 1:
+                dev[pos], holdout[other] = j, i
+                break
+        else:
+            raise ValueError("Cannot separate atomic facts at this split size")
+
+
+def bank(
+    *,
+    development_per_domain=DEV_PER_DOMAIN,
+    confirmation_per_domain=ITEMS_PER_DOMAIN - DEV_PER_DOMAIN,
+):
     rng = random.Random(61703)
     splits = [[], []]
     for domain in DOMAINS:
-        indices = list(range(128))
+        indices = list(range(ITEMS_PER_DOMAIN))
         rng.shuffle(indices)
-        for split, group in enumerate((indices[:16], indices[16:])):
+        groups = indices[:DEV_PER_DOMAIN], indices[DEV_PER_DOMAIN:]
+        if domain == "facts":
+            _separate_facts(*groups)
+        for split, group in enumerate(groups):
             keys = list(range(4)) * (len(group) // 4)
             rng.shuffle(keys)
             for i, key in zip(group, keys, strict=True):
@@ -165,20 +199,20 @@ def bank():
                             stem = stem.replace(f"{a} runners", f"{a + 150} runners")
                         y = b + c
                 else:
-                    n = i % 64 + 1
-                    if i < 64:
+                    n = _fact_index(i) + 1
+                    if i < QUESTIONS_PER_DIRECTION:
                         stem = f"Which element symbol has atomic number {n}?"
                         y = ELEMENTS[n - 1]
                     else:
-                        stem = f"What is the atomic number of {ELEMENTS[n - 1 + 54]}?"
-                        y = n + 54
+                        stem = f"What is the atomic number of {ELEMENTS[n - 1]}?"
+                        y = n
                 pool = (
                     [v for v in ELEMENTS if v != y]
                     if isinstance(y, str)
                     else [
                         v
                         for v in range(max(0, y - 10), y + 11)
-                        if v != y and (domain != "facts" or v <= 118)
+                        if v != y and (domain != "facts" or 1 <= v <= len(ELEMENTS))
                     ]
                 )
                 choices = rng.sample(pool, 3)
@@ -188,6 +222,22 @@ def bank():
                 )
     for items in splits:
         rng.shuffle(items)
+    for split, count in enumerate((development_per_domain, confirmation_per_domain)):
+        if (
+            type(count) is not int
+            or count < 4
+            or count % 4
+            or count > len(splits[split]) // len(DOMAINS)
+        ):
+            raise ValueError("Invalid balanced subset size")
+        seen = Counter()
+        subset = []
+        for row in splits[split]:
+            key = row["domain"], row["key"]
+            if seen[key] < count // 4:
+                subset.append(row)
+                seen[key] += 1
+        splits[split] = subset
     return splits
 
 
@@ -223,9 +273,9 @@ def main():
         args.root.resolve()
     ):
         raise ValueError("Use a fresh output outside the model")
-    from .confirm_gpu import evaluate
+    from .adapters import evaluate_study
 
-    evaluate(args.root, args.output)
+    evaluate_study(args.root, args.output, "confirm")
 
 
 if __name__ == "__main__":

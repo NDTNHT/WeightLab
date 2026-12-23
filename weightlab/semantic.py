@@ -121,7 +121,6 @@ def _json(text):
 
 
 def _typed(value, depth=0):
-    # Keep JSON booleans distinct from 0 and 1 even inside nested arrays.
     if depth > 16:
         raise ValueError("JSON depth exceeds 16")
     if isinstance(value, dict):

@@ -9,7 +9,6 @@ from weightlab.streaming import iter_tiles, tensor_statistics
 
 
 def fixture(values, dtype="F32"):
-    # Exercise the real slice validation/decoding without a filesystem.
     cp = Checkpoint.__new__(Checkpoint)
     cp.identity = "synthetic"
     cp.tensors = {"w": SimpleNamespace(shape=values.shape, dtype=dtype, file="model")}

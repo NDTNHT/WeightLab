@@ -2,6 +2,8 @@
 
 import numpy as np
 
+from .checkpoint import MAX_ELEMENTS
+
 
 def _array(value, *, vector=False):
     a = np.asarray(value)
@@ -9,8 +11,8 @@ def _array(value, *, vector=False):
         raise ValueError(
             "Expected a nonempty matrix" + (" or vector" if vector else "")
         )
-    if a.size > 4_194_304 or np.iscomplexobj(a):
-        raise ValueError("Select at most 4,194,304 real elements")
+    if a.size > MAX_ELEMENTS or np.iscomplexobj(a):
+        raise ValueError(f"Select at most {MAX_ELEMENTS:,} real elements")
     return np.asarray(a, dtype=np.float64)
 
 
@@ -43,7 +45,6 @@ def stats(a):
         "nonfinite": int((~np.isfinite(a)).sum()),
     }
     if report["nonfinite"]:
-        # Avoid silently dropping corrupt entries or treating them as zero.
         return report
     _finite(a)
     mag = np.abs(a)
@@ -285,7 +286,6 @@ def replay(gate, up, down, inputs, neuron=None, factor=1.0, other_inputs=None):
         result["feature_preview"] = features[:8, neuron].tolist()
         result["edited_feature_preview"] = edited[:8, neuron].tolist()
     if len(gate) > 1:
-        # Preserve the intervention's per-token L2 magnitude along one random feature direction.
         direction = np.random.default_rng(0).standard_normal(len(gate))
         if neuron is not None:
             direction[neuron] = 0.0

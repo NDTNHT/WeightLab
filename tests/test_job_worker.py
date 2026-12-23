@@ -1,7 +1,6 @@
 import json
 import subprocess
 import sys
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -15,19 +14,19 @@ from weightlab.job_worker import main, parse_options
 def test_defaults():
     assert parse_options({"kind": "router"}, False) == {
         "kind": "router",
-        "layer": 0,
+        "layer": None,
         "expert": 0,
         "start": 0,
-        "count": 128,
+        "count": None,
         "factor": 0.9,
         "seed": 42,
-        "controls": 8,
-        "top_k": 8,
+        "controls": None,
+        "top_k": None,
     }
     for kind in ("scan", "functional"):
         settings = parse_options({"kind": kind}, False)
         assert parse_options(settings, False) == settings
-        assert settings["count"] == 256
+        assert settings["count"] is None
 
 
 @pytest.mark.parametrize("kind", ["contextual", "confirm", "reliability"])
@@ -52,7 +51,7 @@ def test_gpu_gate(kind):
         {"kind": "router", "seed": 2**32},
         {"kind": "router", "top_k": 0},
         {"kind": "router", "controls": 33},
-        {"kind": "router", "expert": 512},
+        {"kind": "router", "expert": 1024},
         {"kind": "router", "router": "other"},
         {"kind": "router", "factor": False},
         {"kind": "scan", "count": 257},
@@ -112,7 +111,7 @@ def _result(stdout):
 
 def test_router_process(root, tmp_path):
     output = tmp_path / "run"
-    options = {"kind": "router", "count": 4, "start": 1, "controls": 2, "top_k": 2}
+    options = {"kind": "router", "count": 4, "start": 1, "controls": 2}
     identity = Checkpoint(root).identity
     run = subprocess.run(
         [
@@ -136,6 +135,7 @@ def test_router_process(root, tmp_path):
         "report.json",
     ]
     report = json.loads((output / "report.json").read_text())
+    assert report["spec"]["top_k"] == result["summary"]["top_k"] == 2
     assert report["spec"]["tokens"] == [1, 2, 3, 4]
     assert (
         result["summary"]["target"]["changed_sets"] == report["target"]["changed_sets"]
@@ -166,6 +166,8 @@ def test_functional(root, tmp_path, capsys, supplied):
         "controls": 2,
         "expert": 1,
     }
+    if not supplied:
+        options["start"] = 0
     output = tmp_path / "results"
     args = [root, output, Checkpoint(root).identity, json.dumps(options)]
     if supplied:
@@ -205,7 +207,8 @@ def test_rejections(root, tmp_path):
 
 
 def test_contextual_summary(root, tmp_path, monkeypatch, capsys):
-    def evaluate(model, output):
+    def evaluate(model, output, kind):
+        assert kind == "contextual"
         assert model == root
         output.mkdir()
         report = {
@@ -217,8 +220,72 @@ def test_contextual_summary(root, tmp_path, monkeypatch, capsys):
         }
         (output / "report.json").write_text(json.dumps(report))
 
-    monkeypatch.setitem(
-        sys.modules, "weightlab.swift_prefill", SimpleNamespace(evaluate=evaluate)
-    )
+    monkeypatch.setattr("weightlab.adapters.evaluate_study", evaluate)
     main([root, tmp_path / "out", Checkpoint(root).identity, '{"kind":"contextual"}'])
     assert _result(capsys.readouterr().out)["summary"]["correct"] == {"target": 1}
+
+
+def test_functional_auto_window(root, tmp_path, capsys):
+    from safetensors.numpy import load_file
+
+    from weightlab.functional import replay
+
+    weights = root / "weights.safetensors"
+    arrays = load_file(weights)
+    arrays[EMBED] = np.tile(arrays[EMBED], (52, 1))
+    save_file(arrays, weights)
+    options = parse_options({"kind": "functional"}, False)
+    main([root, tmp_path / "job", Checkpoint(root).identity, json.dumps(options)])
+    summary = _result(capsys.readouterr().out)["summary"]
+    actual = json.loads((tmp_path / "job/report.json").read_text())
+    direct = replay(root, tmp_path / "direct")
+    assert actual == direct
+    assert summary["start"] == 512 and summary["count"] == 8
+    assert actual["layers"][0]["target"]["expert"] == 0
+    assert len(actual["layers"][0]["controls"]) == 3
+
+
+def test_functional_auto_capture_window(root, tmp_path, capsys):
+    source = tmp_path / "captures"
+    source.mkdir()
+    save_file(
+        {"router_input.0": np.ones((7, 3), dtype="f")},
+        str(source / "inputs.safetensors"),
+    )
+    main(
+        [
+            root,
+            tmp_path / "job",
+            Checkpoint(root).identity,
+            '{"kind":"functional"}',
+            source,
+        ]
+    )
+    summary = _result(capsys.readouterr().out)["summary"]
+    assert summary["start"] == 0 and summary["count"] == 7
+    assert [row["layer"] for row in summary["layers"]] == [0]
+
+
+@pytest.mark.parametrize("kind", ["functional", "router"])
+def test_expert_limit(kind):
+    assert parse_options({"kind": kind, "expert": 1023}, False)["expert"] == 1023
+    with pytest.raises(ValueError):
+        parse_options({"kind": kind, "expert": 1024}, False)
+
+
+def test_catalog_resolves_top_k(root, tmp_path):
+    from weightlab.jobs import Jobs
+
+    manager = Jobs(Checkpoint(root), tmp_path / "jobs")
+    assert manager.catalog()["experiments"]["router"]["defaults"]["top_k"] == 2
+
+
+def test_worker_inherits_openblas(monkeypatch, root, tmp_path):
+    from weightlab.jobs import _worker
+
+    monkeypatch.setenv("OPENBLAS_NUM_THREADS", "3")
+    monkeypatch.setattr(subprocess, "Popen", lambda _, **kw: kw["env"])
+    assert (
+        _worker(Checkpoint(root), tmp_path / "job", {}, None)["OPENBLAS_NUM_THREADS"]
+        == "3"
+    )

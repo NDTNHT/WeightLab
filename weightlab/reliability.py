@@ -1,4 +1,4 @@
-"""Fixed, item-level reliability checks for Swift-Qwen4."""
+"""Offline decoder reliability study."""
 
 import argparse
 import random
@@ -7,19 +7,28 @@ from pathlib import Path
 import numpy as np
 
 from .confirm import paired
+from .swift_settings import Study
 
-N = 96
-DEV_SIZE = 32
+PER_FAMILY = Study().reliability_per_family
+FAMILIES = 6
+N = FAMILIES * PER_FAMILY
+DEV_SIZE = 2 * PER_FAMILY
 TEMPS = (0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0)
 THRESHOLD = 0.70
-SKIPS = (13, 26, 35, 38)
+SKIPS = Study().bypass_layers
 
 
-def items():
+def items(per_family=PER_FAMILY):
+    if (
+        type(per_family) is not int
+        or not 4 <= per_family <= PER_FAMILY
+        or per_family % 4
+    ):
+        raise ValueError("Invalid reliability family size")
     rng = random.Random(71037)
     rows = []
-    for family in range(6):
-        keys = list(range(4)) * 4
+    for family in range(FAMILIES):
+        keys = list(range(4)) * (per_family // 4)
         rng.shuffle(keys)
         for i, k in enumerate(keys):
             a = 11 + i
@@ -39,19 +48,15 @@ def items():
             opts = rng.sample([n for n in range(10) if n != y], 3)
             opts.insert(k, y)
             rows.append({"family": family, "stem": stem, "options": opts, "key": k})
-    if len({r["stem"] for r in rows}) != N:
+    if len({r["stem"] for r in rows}) != FAMILIES * per_family:
         raise ValueError("Duplicate stem")
     return rows
 
 
-def prompt(row, rotation=0, mode="normal"):
+def prompt(row, rotation=0, mode="normal", *, options=None):
     if mode not in ("normal", "lines", "no_cue", "direct") or rotation not in range(4):
         raise ValueError("Invalid condition")
-    sys = (
-        ""
-        if mode == "no_cue"
-        else "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
-    )
+    fmt = options or Study()
     options = row["options"][rotation:] + row["options"][:rotation]
     sep = "\n" if mode == "lines" else " "
     text = sep.join(f"{k}. {v}" for k, v in zip("ABCD", options, strict=True))
@@ -60,14 +65,7 @@ def prompt(row, rotation=0, mode="normal"):
         if mode == "direct"
         else text + "\nAnswer with just the letter."
     )
-    return (
-        sys
-        + "<|im_start|>user\n"
-        + row["stem"]
-        + "\n"
-        + suffix
-        + "<|im_end|>\n<|im_start|>assistant\n<think></think>"
-    )
+    return fmt.wrap(row["stem"] + "\n" + suffix, cue=mode != "no_cue")
 
 
 def probabilities(logits, temp=1.0):
@@ -126,22 +124,31 @@ def rotations(values):
 
 def summarize(data):
     rows = data["items"]
+    per_family = data.get("per_family", PER_FAMILY)
+    if (
+        type(per_family) is not int
+        or not 4 <= per_family <= PER_FAMILY
+        or per_family % 4
+    ):
+        raise ValueError("Invalid family size")
+    n = per_family * FAMILIES
+    dev_size = 2 * per_family
     k = np.array([r["key"] for r in rows])
     gold = [str(r["options"][r["key"]]) for r in rows]
-    test = slice(DEV_SIZE, None)
-    dev = slice(DEV_SIZE)
+    test = slice(dev_size, None)
+    dev = slice(dev_size)
     raw = data["scores"]
     probs = {name: probabilities(v) for name, v in raw.items()}
     base = probs["order0"]
     if (
-        len(rows) != N
-        or any(len(v) != N for v in probs.values())
-        or len(data["direct"]) != N
+        len(rows) != n
+        or any(len(v) != n for v in probs.values())
+        or len(data["direct"]) != n
     ):
         raise ValueError("Unexpected sample count")
     best = min(
         TEMPS,
-        key=lambda t: metrics(probabilities(raw["order0"][:DEV_SIZE], t), k[dev])[
+        key=lambda t: metrics(probabilities(raw["order0"][:dev_size], t), k[dev])[
             "nll"
         ],
     )
@@ -171,8 +178,8 @@ def summarize(data):
             }
         )
     return {
-        "dev": DEV_SIZE,
-        "holdout": N - DEV_SIZE,
+        "dev": dev_size,
+        "holdout": n - dev_size,
         "temperature": best,
         "conditional_n": int(trigger[test].sum()),
         "consistent": int((semantic[:, test] == semantic[0, test]).all(0).sum()),
@@ -197,9 +204,9 @@ def main():
         args.root.resolve()
     ):
         raise ValueError("Choose a new directory outside the model")
-    from .reliability_gpu import evaluate
+    from .adapters import evaluate_study
 
-    evaluate(args.root, args.output)
+    evaluate_study(args.root, args.output, "reliability")
 
 
 if __name__ == "__main__":

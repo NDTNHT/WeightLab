@@ -487,7 +487,23 @@ def build(lab: Lab, captures=None, *, evaluation=False, jobs=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--checkpoint", required=True, type=Path)
+    parser.add_argument(
+        "--checkpoint", type=Path, help="Initial model, named default in a registry"
+    )
+    parser.add_argument(
+        "--model",
+        action="append",
+        default=[],
+        metavar="NAME=PATH",
+        help="Register a local checkpoint. Repeat for model_list and model_select. The first model starts active when --checkpoint is omitted.",
+    )
+    parser.add_argument(
+        "--model-captures",
+        action="append",
+        default=[],
+        metavar="NAME=PATH",
+        help="Assign an independent captures directory to a registered model.",
+    )
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--captures", type=Path)
     parser.add_argument(
@@ -505,12 +521,36 @@ def main():
     )
     parser.add_argument(
         "--gpu-jobs",
+        "--inference-jobs",
         action="store_true",
-        help="Also enable fixed Swift CUDA studies (requires --jobs-dir)",
+        help="Also enable local model inference jobs (requires --jobs-dir)",
     )
     args = parser.parse_args()
     if args.gpu_jobs and args.jobs_dir is None:
         parser.error("--gpu-jobs requires --jobs-dir")
+    if args.model:
+        from .registry import registry_server
+
+        try:
+            server = registry_server(
+                args.model,
+                args.db,
+                checkpoint=args.checkpoint,
+                reference=args.reference,
+                captures=args.captures,
+                model_captures=args.model_captures,
+                evaluation=args.evaluation,
+                jobs_dir=args.jobs_dir,
+                gpu=args.gpu_jobs,
+            )
+        except (OSError, ValueError, TypeError) as error:
+            parser.error(str(error))
+        server.run(transport="stdio")
+        return
+    if not args.checkpoint:
+        parser.error("supply --checkpoint or one or more --model NAME=PATH entries")
+    if args.model_captures:
+        parser.error("--model-captures requires --model")
     for root in (args.checkpoint, args.reference, args.captures):
         if root and args.db.resolve().is_relative_to(root.resolve()):
             parser.error(

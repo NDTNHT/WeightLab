@@ -114,16 +114,7 @@ def decoder_depth(config, tensors):
     ]
     if any(type(v) is not int or v <= 0 or v != declared[0] for v in declared):
         raise ValueError("Invalid or conflicting decoder depth")
-    # Match anchored stacks, never a generic layer number from an auxiliary tensor.
-    stacks = {}
-    for name in tensors:
-        match = _DECODER_TENSOR.match(name)
-        if match:
-            stacks.setdefault(match[1], set()).add(int(match[2]))
-    if "text_config" in config and "model.language_model.layers" in stacks:
-        stacks = {"model.language_model.layers": stacks["model.language_model.layers"]}
-    if len(stacks) > 1:
-        raise ValueError("Ambiguous text decoder stacks")
+    stacks = _stacks(config, tensors)
     if not stacks:
         if declared:
             return declared[0]
@@ -137,15 +128,33 @@ def decoder_depth(config, tensors):
     return depth
 
 
+def decoder_stack(config, tensors):
+    stacks = _stacks(config, tensors)
+    if not stacks:
+        raise ValueError("Missing decoder block tensors")
+    return next(iter(stacks))
+
+
+def _stacks(config, tensors):
+    stacks = {}
+    for name in tensors:
+        match = _DECODER_TENSOR.match(name)
+        if match:
+            stacks.setdefault(match[1], set()).add(int(match[2]))
+    if "text_config" in config and "model.language_model.layers" in stacks:
+        stacks = {"model.language_model.layers": stacks["model.language_model.layers"]}
+    if len(stacks) > 1:
+        raise ValueError("Ambiguous text decoder stacks")
+    return stacks
+
+
 _DECODER_TENSOR = re.compile(
-    r"^(model[.]language_model[.]layers|language_model[.](?:model[.])?layers|model[.]layers|model[.]decoder[.]layers|transformer[.]h|layers)[.]([0-9]{1,9})[.]"
+    r"^(model[.]language_model[.]layers|language_model[.](?:model[.])?layers|model[.]layers|model[.]decoder[.]layers|transformer[.](?:h|blocks|layers)|gpt_neox[.]layers|decoder[.]layers|backbone[.]layers|model[.]blocks|blocks|layers)[.]([0-9]{1,9})[.]"
 )
 
 
 class Checkpoint:
     def __init__(self, root: Path):
-        # Windows may deny final-path queries on readable directories. Verify
-        # existence and directory type directly, then validate each child.
         self.root = Path(root).resolve()
         if not self.root.is_dir():
             raise ValueError("Supply a checkpoint directory")
@@ -180,6 +189,7 @@ class Checkpoint:
             names = sorted(p.name for p in self.root.glob("*.safetensors"))
         if not names or len(names) > 4096:
             raise ValueError("Expected 1 to 4096 SafeTensors shards")
+        layout = digest.copy()
         budget = 128 << 20
         for name in names:
             if not name.endswith(".safetensors"):
@@ -194,17 +204,18 @@ class Checkpoint:
                 header = stream.read(n)
                 digest.update(json.dumps([name, stamp, n]).encode())
                 digest.update(header)
+                layout.update(json.dumps([name, (stamp[0], 0), n]).encode())
+                layout.update(header)
                 self._register(name, _object(header), 8 + n, stamp[0], mapping)
         if mapping is not None and len(mapping) != len(self.tensors):
             raise ValueError("Missing tensors listed in weight_map")
-        # Fast invalidation key. Hash actual selected weight bytes for edit verification.
         self.identity = digest.hexdigest()
+        self.layout_identity = layout.hexdigest()
         dtype_elements = Counter()
         dtype_bytes = Counter()
         for tensor in self.tensors.values():
             dtype_elements[tensor.dtype] += math.prod(tensor.shape)
             dtype_bytes[tensor.dtype] += tensor.nbytes
-        # A partial checkpoint can still be inspected even when replay is unavailable.
         try:
             depth = decoder_depth(self.config, self.tensors)
         except (TypeError, ValueError):
@@ -475,7 +486,6 @@ class Checkpoint:
             "F8_E8M0",
         }:
             raise ValueError("Invalid inverse-scale grid or precision")
-        # Slice the intersecting blocks before broadcasting, including partial edges.
         ids = [np.arange(s.start, s.stop) // b for s, b in zip(spans, self.block)]
         region = tuple(slice(i[0], i[-1] + 1) for i in ids)
         scales = self._slice(scale, prefix + region).astype(np.float32)

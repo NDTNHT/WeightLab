@@ -4,12 +4,10 @@ import math
 
 import numpy as np
 
+from .checkpoint import MAX_ELEMENTS
 from .mathops import _GAP_WARNING, _finite, cutoff_diagnostic
 
-# A full product is never materialized. Cap both the matrix tile and the
-# combined tall and wide sketches, including space for temporary QR copies.
 _TILE = 1024
-_MAX_SKETCH_ELEMENTS = 4_000_000
 
 
 def _product(
@@ -74,8 +72,10 @@ def randomized_spectrum(
         raise ValueError("Expected a nonempty matrix")
     k = min(k, min(shape))
     width = min(k + oversampling, min(shape))
-    if sum(shape) * width > _MAX_SKETCH_ELEMENTS:
-        raise ValueError("Sketch exceeds 4,000,000 entries. Reduce k or oversampling.")
+    if sum(shape) * width > MAX_ELEMENTS:
+        raise ValueError(
+            f"Sketch exceeds {MAX_ELEMENTS:,} entries. Reduce k or oversampling."
+        )
 
     def multiply(basis, transpose=False, measure=False):
         return _product(

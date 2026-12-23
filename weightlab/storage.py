@@ -49,7 +49,6 @@ class Selection:
         v = self.values[i]
         if self.values.dtype.kind in "iub":
             value = v.item()
-            # JSON consumers often use binary64 for every number.
             if abs(value) > 2**53 - 1:
                 value = str(value)
         else:
@@ -69,7 +68,6 @@ class Selection:
                 "Use an offset inside the selected region and a count from 1 to 64"
             )
         stop = min(offset + count, self.values.size)
-        # Preserve exact integer order. Promote low-precision float formats for NumPy.
         x = self.values
         if x.dtype.kind not in "iub":
             x = x.astype(np.float64)

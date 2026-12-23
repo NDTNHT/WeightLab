@@ -304,8 +304,6 @@ def test_tool_suite(tmp_path, evaluation, transport):
     if transport == "stdio":
         patch = asyncio.run(asyncio.wait_for(run_stdio(), 40))
     else:
-        # FastMCP dispatches these CPU-only handlers synchronously. Exercise
-        # argument validation and serialization even on hosts without sockets.
         with pytest.raises(StopIteration) as finished:
             run_local().send(None)
         patch = finished.value.value

@@ -65,7 +65,6 @@ def _projected_patch(row, source, factor, basis):
         or basis.numel() > 1048576
     ):
         raise ValueError("require a bounded [directions, hidden] basis")
-    # Keep low precision activations out of the projection and Gram check.
     dtype = torch.float64 if row.dtype == torch.float64 else torch.float32
     with torch.autocast(device_type=row.device.type, enabled=False):
         q = basis.to(device=row.device, dtype=dtype)

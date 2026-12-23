@@ -9,6 +9,8 @@ Answer the user's research question at the narrowest scope that supports it. For
 
 ## Establish the selection
 
+When available, call `model_list` and select the intended registered name with `model_select`. Selection is session-wide. Recheck checkpoint identity and `job_catalog` after switching. Use the detected decoder stack, actual layer range and supported options. Generic contextual studies capture block inputs. Only genuine router inputs are suitable for routed functional replay.
+
 For weight measurements, use `checkpoint_summary` and filter `tensor_inventory` by `query`. Confirm the exact name, shape, dtype, file and byte offset. Check the source and identity of each checkpoint. Inferred roles are hints. Verify axis order, fused projection boundaries and expert layout against the model definition when interpreting them.
 
 - For stored bytes, call `inspect_region` with `{"region":{"name":"model.layers.0.mlp.gate.weight","bounds":[[1,2],[2,3]]}}`. Use one zero-based half-open range per axis. This selects row 1, column 2.

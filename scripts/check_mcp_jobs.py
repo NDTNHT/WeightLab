@@ -1,4 +1,4 @@
-"""Smoke-test WeightLab jobs over MCP stdio with a local Swift checkpoint."""
+"""Smoke-test WeightLab jobs over MCP stdio with a local routed MoE checkpoint."""
 
 import argparse
 import asyncio
@@ -134,7 +134,9 @@ async def check(root, work, gpu=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", type=Path, required=True, help="Swift checkpoint")
+    parser.add_argument(
+        "--root", type=Path, required=True, help="routed MoE checkpoint"
+    )
     parser.add_argument(
         "--work", type=Path, required=True, help="Output and database directory"
     )
