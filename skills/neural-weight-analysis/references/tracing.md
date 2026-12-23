@@ -14,6 +14,8 @@ Here greater cosine distance predicts a lower margin in the sample (r = −1). B
 
 ## Layerwise semantic margin
 
+Both drift analyses return `*_loo_r2` for each block. Each fit leaves one question out and predicts its margin delta from drift. A positive value beats the training-fold mean in squared error. A negative value does worse. Fewer than four independent pairs, a constant outcome or insufficient predictor variation in any fold gives null. Layer selection still needs a separate validation set.
+
 Supply residuals **before** final normalization. Match the model's rmsnorm or layernorm, epsilon (default 1e-5), norm_weight, norm_bias and head_bias (defaults: unit gain, zero biases). Use 2–32 single-token candidate output rows. Each order lists semantic IDs in head-row order for each question.
 
 ```json
@@ -21,6 +23,8 @@ Supply residuals **before** final normalization. Match the model's rmsnorm or la
 ```
 
 Red keeps its lead at block 4 despite a label swap, then loses it at 9. A tie is not a lead. Correlations here use **same-block** lens deltas. A widening gap suggests an interval to test, not a causal block: intermediate states may be poorly calibrated for the final head.
+
+`clean_leads` and `variant_leads` track gains and losses within each condition since the previous sampled block. `lost_lead` and `gained_lead` compare clean to variant at the current block. A transition between sampled blocks cannot identify which intervening block caused it.
 
 ## Read traces from SafeTensors
 

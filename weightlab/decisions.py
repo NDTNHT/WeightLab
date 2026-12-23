@@ -59,13 +59,25 @@ def decision_boundary_sensitivity(
 
     high = np.abs(before) > threshold
     correct = before > 0
+    edited_high = np.abs(after) > threshold
+    edited_correct = after > 0
     return {
         "threshold": threshold,
         "overall": describe(np.ones(len(pairs), dtype=bool)),
         "baseline_ties": int((before == 0).sum()),
         "edited_ties": int((after == 0).sum()),
         "by_baseline": {
-            level + "_" + outcome: describe(conf & status)
+            level + "_" + outcome: {
+                **describe(conf & status),
+                "edited_counts": {
+                    tier + "_" + result: int((conf & status & strength & win).sum())
+                    for tier, strength in [("high", edited_high), ("low", ~edited_high)]
+                    for result, win in [
+                        ("correct", edited_correct),
+                        ("incorrect", ~edited_correct),
+                    ]
+                },
+            }
             for level, conf in [("high", high), ("low", ~high)]
             for outcome, status in [("correct", correct), ("incorrect", ~correct)]
         },
@@ -154,8 +166,17 @@ def _contrasts(pairs):
         )
 
     moved_last = [(a, b) for a, b in comparable if a["labels"][-1] != b["labels"][-1]]
+    # Orient comparisons by the correct option's location, independent of input order.
+    last_effect = [
+        last["margin"] - other["margin"]
+        for a, b in pairs
+        if a["correct_last"] != b["correct_last"]
+        for last, other in [(a, b) if a["correct_last"] else (b, a)]
+    ]
     return {
         "pairs": len(pairs),
+        "correct_last_pairs": len(last_effect),
+        "margin_last_minus_nonlast": _distribution(last_effect),
         "decisive_pairs": len(valid),
         "semantic_stability": agreement("answer", valid),
         "position_stability": agreement("position", valid),
@@ -214,6 +235,7 @@ def answer_position_bias(
                 "labels": v.labels,
                 "system": v.system,
                 "margin": margin,
+                "correct_last": i == k - 1,
                 "position": None if j is None else j + 1,
                 "label": None if j is None else v.labels[j],
                 "answer": None if j is None else v.answers[j],

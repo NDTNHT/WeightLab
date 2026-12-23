@@ -195,6 +195,10 @@ Weight differences alone cannot establish model quality. Alongside the diagnosti
 
 The evaluation flag enables 17 additional tools (41 total). Use the inner object under each tool name in the examples as its MCP arguments.
 
+For the demo, start the evaluation server with `python -m weightlab.server --checkpoint demo-model --evaluation` in the project environment. In an existing MCP configuration append `--evaluation` to the server arguments and restart the connection. Add `--captures DIR` to analyze saved decoder traces.
+
+For live interventions, [patch_trial and expert_trial](skills/neural-weight-analysis/references/causal.md) collect matched rows inside a trusted PyTorch process. The MCP tools analyze those rows. A patch trial runs seven forwards, including an unrelated donor, an identity check and a reverse patch. An expert trial runs four forwards and requires verified routing for each item.
+
 | Question | Tool | Example |
 | --- | --- | --- |
 | Does the choice follow a label, position or semantic answer? | `answer_position_bias`, `decision_boundary_sensitivity` | [Decisions](skills/neural-weight-analysis/references/decisions.md) |
@@ -218,6 +222,55 @@ See [Contributing](CONTRIBUTING.md) for the test suite, packaging commands and i
 ## License
 
 WeightLab is distributed under the [MIT License](LICENSE).
+
+## Run experiments over MCP
+
+Add `--jobs-dir /private/weightlab-jobs` to the existing stdio server command. Use a trusted, private directory outside the model, reference and captures. Jobs are off by default. Add `--gpu-jobs` only on the reviewed Swift snapshot and with its trusted local CUDA dependencies installed. These switches are independent of `--evaluation`. Neither a worker command nor a filesystem path is a tool argument.
+
+1. Call `job_catalog` for available kinds and defaults. CPU: `router`, `scan`, `functional`. GPU: `contextual`, `confirm`, `reliability`. Confirm resource-intensive runs with the user first.
+2. Example `job_start` arguments: `{"kind":"router","options":{"layer":13,"expert":27,"count":32}}`. Keep the MCP connection open. Poll `job_status` with the returned `job_id`. A completed job includes a compact summary, output directory and relative artifact names. Use `job_list` to find the last 32 jobs in this server session. Full local reports and sensitive captures are not sent over MCP.
+3. To reuse a contextual run, call `job_start` with `{"kind":"functional","capture_job_id":"<completed contextual job ID>"}`. This uses its 32 final-token inputs. Pass only supported numeric settings in options; omit kind there.
+4. `job_cancel` takes the job ID. Only one job can run per server process. Normal shutdown cancels the active worker. Session history is in memory; output files persist. Ignore partial files from failed or cancelled attempts. Long studies can occupy the GPU for tens of minutes.
+
+## Swift reliability
+
+Run `weightlab-reliability CHECKPOINT NEW_DIRECTORY` in the offline CUDA environment described below. The protocol fixes six families of single-digit problems before scoring. Only the first two (32 items) fit temperature by minimum four-way negative log likelihood. All reported accuracy comparisons use the remaining four families (64 items). Every item is evaluated in all four cyclic orders; the pooled prediction averages probabilities after undoing the permutation. Repeated orders are not independent examples. Five equal-width confidence bins and multiclass Brier scores concern only the four labels.
+
+Canonical prompts also get a multiline variant and a version omitting the effort-off system cue. The assistant prefix closes thinking in all variants; this tests prompt cues, not extended reasoning. Direct probes omit options and greedily generate one unrestricted vocabulary token; trimmed non-digits count as misses. No claim is made about continuation tokens.
+
+The layer readout reuses the final head at every depth and is diagnostic, not a causal attribution. Separate interventions replace only the final valid position after one block with its input and run the remaining blocks normally. Other comparisons use block 13 router row 27 at 90%, either globally, by retaining only its final-position state, or as a second pass when baseline A–D confidence is below 0.70. These use no answer keys. A sham continuation must match exactly. Interpret paired statistics as exploratory given multiple comparisons and repeated templates. No changes are saved to the checkpoint.
+
+## Swift confirmation
+
+Run `weightlab-confirm CHECKPOINT NEW_DIRECTORY` with the same trusted offline CUDA setup as the pilot. The 64-item development split checks sham equality, screens row 27 at 80/90/110/120%, selects the most accurate edit (first in listed order on ties), and ranks other 90% edits by absolute difference in changed top-eight set counts, then baseline hits and row ID. Controls and factors are frozen before the second pass. A BF16 projection with FP32 softmax and CUDA top-k must reproduce dispatched sets on every valid token at blocks 8, 13 and 35, plus edited block 13.
+
+The prespecified comparison is row 27 at 90% vs baseline on 448 disjoint items. Answer positions are balanced within domain. The first 64 receive a cyclic option shift in a separate pass through the same batch pipeline. These repeats are not independent items. Routing counts include rotations. Accuracy, paired repairs and regressions use only originals. Exact two-sided McNemar p-values assume independent pairs; shared templates and repeated chemical facts limit this interpretation. Other comparisons are exploratory. This tests forced-choice arithmetic, ordering, Python expressions and periodic-table knowledge, not free generation.
+
+## Contextual Swift pilot
+
+Run `weightlab-contextual CHECKPOINT run-context` in an offline CUDA environment with BF16 PyTorch, Tokenizers and Transformers with Qwen4 MoE support. This optional CLI checks the reviewed checkpoint metadata fingerprint. It streams decoder blocks and gathers PLE rows without loading the standalone adapter or pickle caches. Choose a new output outside the model.
+
+The 32 fixed arithmetic prompts balance answer positions. Blocks 0–12 are shared. From block 13 onward, baseline, sham, row 27 scaled to 90% and two controls use identical batches. Controls match absolute edit magnitude before BF16 rounding, preferring similar valid-token selection counts then row norms without using grades. The report compares actual top-eight sets with FP64 replay and scores A–D next-token logits, not generated answers. Check sham agreement and exposure first. Use --count 32 for replay of the private final-token captures. This is a small synthetic pilot, not a benchmark.
+
+## Replay a routed mixture
+
+Run `weightlab-functional CHECKPOINT run-functional --layers 8 13 35 --expert 27 --start 512 --count 256 --factor 0.9`. For an independent window use a new output path and --start 768. These inputs are raw embedding rows, not prompts. Expert numbers are local to each layer.
+
+For captured inputs, add `--captures DIRECTORY --start 0` and set --count to the number of rows (1–256). In a trusted inference process, save the actual inputs to each router in SafeTensors matrices named `router_input.8`, `router_input.13` and `router_input.35` (items by hidden width, identical item order). Capture the router inputs after any mixing and normalization, not residuals or logits. Retain prompt IDs and checkpoint provenance privately; tensor names and shapes alone cannot authenticate these. Compare baseline routing with the reference runtime before interpreting differences.
+
+For a trusted PyTorch model in eval mode, use the optional input hook below. Supply a single uncached forward, the actual router projections (one positional input call each) and unique flattened batch/token indices in item order. Use a fresh private capture directory outside the checkpoint. Verify the report's `baseline_top_k` against the original runtime before using intervention results. Captures may contain sensitive prompt information.
+
+```python
+from safetensors.numpy import save_file
+from weightlab.functional import capture_router_inputs
+
+routers = {i: layers[i].mlp.gate for i in (8, 13, 35)}  # verify module paths first
+arrays = capture_router_inputs(routers, forward, rows=positions)
+capture_dir.mkdir(exist_ok=False)
+save_file(arrays, str(capture_dir / "inputs.safetensors"))
+```
+
+The JSON report measures the FP64 routed branch only. It assumes contiguous gate/up halves, SiLU and softmax renormalized over the selected experts, with lower IDs winning ties. Shared experts, adapters, routing corrections and residuals are omitted. Relative shift is the Frobenius norm of the output change divided by baseline norm (null for zero baseline). Per-input L2 changes follow input order. Eight controls by default match absolute router weight change, preferring similar baseline selection counts then row norms; check actual exposure before comparing. These descriptive comparisons are not significance tests or language-model evaluations.
 
 ## Scan main-language experts
 

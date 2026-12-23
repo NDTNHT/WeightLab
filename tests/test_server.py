@@ -208,6 +208,21 @@ def test_tool_suite(tmp_path, evaluation, transport):
             for name, arguments in examples.items():
                 report = await invoke(name, **arguments)
                 assert report
+                if name == "counterfactual_patch":
+                    assert report["net_restoration_rate"] == 1
+                    assert report["identity_decision_flips"] == 0
+                if name == "expert_causal_contribution":
+                    (pair,) = report["matched_conditions"]
+                    assert (
+                        pair["effects"]["baseline_minus_weakened"]["helpful_to_harmful"]
+                        == 1
+                    )
+                if name == "semantic_answer_consistency":
+                    guide = (guides / "semantic.md").read_text(encoding="utf-8")
+                    (example,) = re.findall(r"```jsonc\s+(.*?)```", guide, re.DOTALL)
+                    graded = await invoke(name, items=[json.loads(example)])
+                    assert graded["mean_item_accuracy"] == 1
+                    assert graded["mean_pair_agreement"] == 0
                 if name == "random_control_distribution":
                     compared = await invoke(
                         name,
@@ -217,6 +232,7 @@ def test_tool_suite(tmp_path, evaluation, transport):
                         control_outcomes={c["id"]: 0 for c in report["controls"]},
                     )
                     assert compared["comparison"]["empirical_upper_tail"] == 0
+                    assert compared["comparison"]["empirical_lower_tail"] == 1
             await invoke("behavioral_contrast", success=[[1], [2]], failure=[[0], [0]])
             x, y = [True, False], [True, True]
             scores = await invoke(

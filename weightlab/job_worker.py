@@ -1,0 +1,251 @@
+"""One trusted experiment per process. Only aggregate measurements go to stdout."""
+
+import json
+import sys
+from pathlib import Path
+from statistics import median
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+class _Options(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+
+
+class _Scan(_Options):
+    kind: Literal["scan"]
+    start: int = Field(default=0, ge=0, le=1_000_000)
+    count: int = Field(default=256, ge=1, le=256)
+    factor: float = Field(default=0.9, ge=0, lt=1)
+
+
+class _Router(_Scan):
+    kind: Literal["router"]
+    count: int = Field(default=128, ge=1, le=256)
+    layer: int = Field(default=0, ge=0, lt=128)
+    expert: int = Field(default=0, ge=0, lt=512)
+    seed: int = Field(default=42, ge=0, lt=2**32)
+    controls: int = Field(default=8, ge=2, le=32)
+    top_k: int = Field(default=8, ge=1, le=32)
+
+
+class _Functional(_Scan):
+    kind: Literal["functional"]
+    expert: int = Field(default=27, ge=0, lt=512)
+    factor: float = Field(default=0.9, ge=0, le=1)
+    controls: int = Field(default=8, ge=2, le=16)
+    layers: list[int] = Field(default=[8, 13, 35], min_length=1, max_length=8)
+
+    @field_validator("layers")
+    @classmethod
+    def check_layers(cls, layers):
+        if len(set(layers)) != len(layers) or not all(0 <= i < 128 for i in layers):
+            raise ValueError("Expected distinct layer indices in 0..127")
+        return layers
+
+
+class _GPU(_Options):
+    kind: Literal["contextual", "confirm", "reliability"]
+
+
+def parse_options(options: dict, allow_gpu: bool) -> dict:
+    """Normalize only the requested runner's fields; paths are never options."""
+    if not isinstance(options, dict) or not isinstance(options.get("kind"), str):
+        raise ValueError("Expected job options with a kind")  # noqa: TRY004
+    kind = options["kind"]
+    if kind in ("contextual", "confirm", "reliability"):
+        if allow_gpu is not True:
+            raise ValueError("GPU jobs are disabled")
+        return _GPU.model_validate(options).model_dump()
+    model = {"router": _Router, "scan": _Scan, "functional": _Functional}.get(kind)
+    if model is None:
+        raise ValueError("Unknown job kind")
+    return model.model_validate(options).model_dump()
+
+
+def _fields(record, *names):
+    return {name: record[name] for name in names}
+
+
+def _gpu(kind, root, output):
+    # GPU entry points write reports rather than returning them. Keep their
+    # optional imports and all per-item records inside the worker.
+    if kind == "contextual":
+        from .swift_prefill import evaluate
+    elif kind == "confirm":
+        from .confirm_gpu import evaluate
+    elif kind == "reliability":
+        from .reliability_gpu import evaluate
+    else:
+        raise ValueError("Unknown GPU job")
+    evaluate(root, output)
+    filename = "report.json" if kind == "contextual" else "summary.json"
+    report = json.loads((output / filename).read_text(encoding="utf-8"))
+    if kind == "contextual":
+        return {
+            "count": len(report["questions"]),
+            "correct": {
+                name: score["correct"] for name, score in report["scores"].items()
+            },
+            "target": _fields(
+                report["edits"]["target"],
+                "before",
+                "after",
+                "set_changes",
+                "last_changes",
+            ),
+        }
+    if kind == "confirm":
+        locked = json.loads((output / "locked.json").read_text(encoding="utf-8"))
+        return {
+            **_fields(locked, "n", "rotation"),
+            "results": {
+                name: _fields(
+                    score,
+                    "correct",
+                    "changes",
+                    "repairs",
+                    "losses",
+                    "p",
+                    "rotation_correct",
+                    "consistent",
+                )
+                for name, score in report["results"].items()
+            },
+        }
+    return {
+        **_fields(
+            report,
+            "dev",
+            "holdout",
+            "temperature",
+            "conditional_n",
+            "consistent",
+            "always_correct",
+            "direct_correct",
+        ),
+        "conditions": {
+            name: _fields(score, "correct", "ece5", "nll", "brier", "repairs", "losses")
+            for name, score in report["conditions"].items()
+        },
+    }
+
+
+def _run(root, output, captures, kind, **settings):
+    if kind == "router":
+        from .expert_scan import EMBED, PREFIX
+        from .runner import replay
+
+        layer = settings.pop("layer")
+        start = settings.pop("start")
+        count = settings.pop("count")
+        report = replay(
+            root,
+            output,
+            router=PREFIX.format(layer) + "gate.weight",
+            embedding=EMBED,
+            tokens=list(range(start, start + count)),
+            **settings,
+        )
+        return {
+            "layer": layer,
+            "count": count,
+            "target": _fields(
+                report["target"],
+                "row",
+                "baseline_selections",
+                "edited_selections",
+                "changed_sets",
+                "changed_winners",
+                "weight_delta_l2",
+            ),
+            "control_median_changed_sets": median(
+                row["changed_sets"] for row in report["controls"]
+            ),
+        }
+    if kind == "scan":
+        from .expert_scan import scan
+
+        report = scan(root, output, **settings)
+        return {
+            **_fields(report, "layers", "positions", "top_k", "count_per_window"),
+            "candidates_by_screen_changes": [
+                _fields(row, "layer", "expert", "screen_changes", "repeat_changes")
+                for row in report["candidates_by_screen_changes"]
+            ],
+        }
+    if kind == "functional":
+        from .functional import replay
+
+        report = replay(root, output, captures=captures, **settings)
+        return {
+            **_fields(report, "input_kind", "count", "top_k"),
+            "layers": [
+                {
+                    **_fields(
+                        row, "layer", "baseline_output_l2", "control_median_delta_l2"
+                    ),
+                    "target": _fields(
+                        row["target"],
+                        "expert",
+                        "before",
+                        "after",
+                        "changed_sets",
+                        "changed_winners",
+                        "output_delta_l2",
+                        "relative_shift",
+                    ),
+                }
+                for row in report["layers"]
+            ],
+        }
+    return _gpu(kind, root, output)
+
+
+def main(argv=None):
+    from .checkpoint import Checkpoint
+
+    args = sys.argv[1:] if argv is None else argv
+    if len(args) not in (4, 5):
+        raise ValueError("Expected ROOT OUTPUT CHECKPOINT_ID OPTIONS_JSON [CAPTURES]")
+    # The trusted launcher has already authorized GPU jobs. Revalidate all
+    # settings independently before importing or running any experiment.
+    options = parse_options(json.loads(args[3]), allow_gpu=True)
+    kind = options["kind"]
+    captures = None
+    if len(args) == 5:
+        if kind != "functional" or not args[4]:
+            raise ValueError("Capture directory only accepted for functional jobs")
+        captures = Path(args[4]).resolve(strict=True)
+    root = Path(args[0]).resolve(strict=True)
+    dest = Path(args[1])
+    output = dest.resolve()
+    if (
+        dest.is_symlink()
+        or output.exists()
+        or output.is_relative_to(root)
+        or (captures is not None and output.is_relative_to(captures))
+    ):
+        raise ValueError("Choose a fresh output directory outside inputs")
+    print("Checking checkpoint", flush=True)
+    if Checkpoint(root).identity != args[2]:
+        raise ValueError("Checkpoint identity mismatch")
+    print(f"Running {kind}", flush=True)
+    summary = _run(root, output, captures, **options)
+    if Checkpoint(root).identity != args[2]:
+        raise ValueError("Checkpoint changed during job")
+    artifacts = sorted(
+        path.relative_to(output).as_posix()
+        for path in output.rglob("*")
+        if path.is_file() and path.resolve() == path
+    )
+    result = {"kind": kind, "summary": summary, "artifacts": artifacts}
+    line = "RESULT " + json.dumps(result, allow_nan=False, separators=(",", ":"))
+    if len(line.encode()) > 12000:
+        raise ValueError("Worker result exceeds size limit")
+    print(line, flush=True)
+
+
+if __name__ == "__main__":
+    main()

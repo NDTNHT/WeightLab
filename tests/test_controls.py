@@ -66,6 +66,26 @@ def test_guide_example():
     json.dumps(report, allow_nan=False)
 
 
+def test_disturbance_bound_is_enforced_and_bound_to_experiment():
+    args = {
+        "inputs": [[1, 2, 3]],
+        "target_update": [[1, 0, 0], [0, 2, 0]],
+        "precision": "fp64",
+        "candidates": 4,
+    }
+    original = run(**args)
+    worst = max(c["activation_abs_error"] for c in original["controls"])
+    assert worst > 0
+    matched = run(**args, activation_abs_tolerance=worst)
+    assert matched["controls"] == original["controls"]
+    assert matched["experiment_id"] != original["experiment_id"]
+    with pytest.raises(ValueError, match="exceeds activation_abs_tolerance"):
+        run(**args, activation_abs_tolerance=worst / 2)
+    with pytest.raises(ValueError, match="requires calibration inputs"):
+        run(activation_abs_tolerance=0)
+    assert run(inputs=[[0, 0, 0]], activation_abs_tolerance=0)["controls"]
+
+
 def test_integer_shared_grid():
     result = run(precision="int8", scale=0.01, candidates=32)
     assert result["encoding"]["scale"] == 0.01
@@ -87,6 +107,9 @@ def test_comparison_requires_matching_ids():
     assert scores["control_mean"] == 0.5
     assert scores["ties"] == 1 and scores["empirical_upper_tail"] == 0.5
     assert scores["plus_one_upper_tail"] == 0.6
+    assert scores["at_most_target"] == 3
+    assert scores["empirical_lower_tail"] == 0.75
+    assert scores["plus_one_lower_tail"] == 0.8
     with pytest.raises(ValueError, match="ID"):
         run(**replay, seed=8)
     with pytest.raises(ValueError, match="control ID"):

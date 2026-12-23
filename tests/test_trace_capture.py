@@ -1,4 +1,3 @@
-import asyncio
 import hashlib
 import json
 import re
@@ -48,8 +47,16 @@ def server(cp):
     return mcp
 
 
+def complete_local(coroutine):
+    # Like test_server's in-process path, these FastMCP handlers complete
+    # synchronously. Fail if a handler starts awaiting external I/O.
+    with pytest.raises(StopIteration) as finished:
+        coroutine.send(None)
+    return finished.value.value
+
+
 def invoke(mcp, name, arguments):
-    _, report = asyncio.run(mcp.call_tool(name, arguments))
+    _, report = complete_local(mcp.call_tool(name, arguments))
     json.dumps(report, allow_nan=False)
     return report
 
@@ -88,7 +95,7 @@ def test_capture_examples(tmp_path):
 
 def test_unchanged_registration_without_captures():
     mcp = server(None)
-    entries = asyncio.run(mcp.list_tools())
+    entries = complete_local(mcp.list_tools())
     assert {t.name for t in entries} == {DRIFT, LENS}
     assert all(t.annotations.readOnlyHint for t in entries)
     for name, args in [(DRIFT, MARGINS), (LENS, OPTIONS)]:

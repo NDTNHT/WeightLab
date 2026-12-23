@@ -1,0 +1,224 @@
+import json
+import subprocess
+import sys
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+from safetensors.numpy import save_file
+
+from weightlab.checkpoint import Checkpoint
+from weightlab.expert_scan import EMBED, PREFIX
+from weightlab.job_worker import main, parse_options
+
+
+def test_defaults():
+    assert parse_options({"kind": "router"}, False) == {
+        "kind": "router",
+        "layer": 0,
+        "expert": 0,
+        "start": 0,
+        "count": 128,
+        "factor": 0.9,
+        "seed": 42,
+        "controls": 8,
+        "top_k": 8,
+    }
+    for kind in ("scan", "functional"):
+        settings = parse_options({"kind": kind}, False)
+        assert parse_options(settings, False) == settings
+        assert settings["count"] == 256
+
+
+@pytest.mark.parametrize("kind", ["contextual", "confirm", "reliability"])
+def test_gpu_gate(kind):
+    with pytest.raises(ValueError, match="GPU"):
+        parse_options({"kind": kind}, False)
+    with pytest.raises(ValueError):
+        parse_options({"kind": kind, "count": 4}, True)
+    assert parse_options({"kind": kind}, True) == {"kind": kind}
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        None,
+        [],
+        {},
+        {"kind": []},
+        {"kind": "other"},
+        {"kind": "router", "layer": -1},
+        {"kind": "router", "count": True},
+        {"kind": "router", "seed": 2**32},
+        {"kind": "router", "top_k": 0},
+        {"kind": "router", "controls": 33},
+        {"kind": "router", "expert": 512},
+        {"kind": "router", "router": "other"},
+        {"kind": "router", "factor": False},
+        {"kind": "scan", "count": 257},
+        {"kind": "scan", "start": "1"},
+        {"kind": "scan", "factor": float("nan")},
+        {"kind": "scan", "factor": 1},
+        {"kind": "functional", "layers": [0, 0]},
+        {"kind": "functional", "layers": [False]},
+        {"kind": "functional", "layers": list(range(9))},
+        {"kind": "functional", "layers": []},
+        {"kind": "functional", "controls": 17},
+        {"kind": "functional", "captures": "path"},
+        {"kind": "functional", "output": "path"},
+    ],
+)
+def test_invalid_options(options):
+    with pytest.raises(ValueError):
+        parse_options(options, True)
+
+
+@pytest.fixture
+def root(tmp_path):
+    model = tmp_path / "tiny model"
+    model.mkdir()
+    config = {
+        "num_hidden_layers": 1,
+        "num_experts": 4,
+        "hidden_size": 3,
+        "moe_intermediate_size": 2,
+        "num_experts_per_tok": 2,
+    }
+    (model / "config.json").write_text(json.dumps(config))
+    rng = np.random.default_rng(32)
+    base = PREFIX.format(0)
+    save_file(
+        {
+            EMBED: rng.normal(size=(10, 3)).astype("f"),
+            base + "gate.weight": rng.normal(size=(4, 3)).astype("f"),
+            base + "experts.gate_up_proj": rng.normal(size=(4, 4, 3)).astype("f"),
+            base + "experts.down_proj": rng.normal(size=(4, 3, 2)).astype("f"),
+        },
+        str(model / "weights.safetensors"),
+    )
+    return model
+
+
+def _result(stdout):
+    lines = stdout.splitlines()
+    assert len(lines) > 1 and lines[-1].startswith("RESULT ")
+    assert stdout.count("RESULT ") == 1 and len(lines[-1].encode()) <= 12000
+    assert all(
+        name not in stdout
+        for name in ("baseline_top_k", "per_input", "logit", "private")
+    )
+    return json.loads(lines[-1][7:])
+
+
+def test_router_process(root, tmp_path):
+    output = tmp_path / "run"
+    options = {"kind": "router", "count": 4, "start": 1, "controls": 2, "top_k": 2}
+    identity = Checkpoint(root).identity
+    run = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "weightlab.job_worker",
+            str(root),
+            str(output),
+            identity,
+            json.dumps(options),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    result = _result(run.stdout)
+    assert result["artifacts"] == [
+        "captures/router.safetensors",
+        "records.sqlite",
+        "report.json",
+    ]
+    report = json.loads((output / "report.json").read_text())
+    assert report["spec"]["tokens"] == [1, 2, 3, 4]
+    assert (
+        result["summary"]["target"]["changed_sets"] == report["target"]["changed_sets"]
+    )
+    assert Checkpoint(root).identity == identity
+
+
+def test_scan(root, tmp_path, capsys):
+    main(
+        [
+            root,
+            tmp_path / "scan",
+            Checkpoint(root).identity,
+            json.dumps({"kind": "scan", "count": 5}),
+        ]
+    )
+    result = _result(capsys.readouterr().out)
+    assert result["summary"]["positions"] == 4
+    assert result["artifacts"] == ["experts.csv", "layers.csv", "report.json"]
+
+
+@pytest.mark.parametrize("supplied", [False, True])
+def test_functional(root, tmp_path, capsys, supplied):
+    options = {
+        "kind": "functional",
+        "layers": [0],
+        "count": 4,
+        "controls": 2,
+        "expert": 1,
+    }
+    output = tmp_path / "results"
+    args = [root, output, Checkpoint(root).identity, json.dumps(options)]
+    if supplied:
+        source = tmp_path / "private"
+        source.mkdir()
+        save_file(
+            {"router_input.0": np.ones((4, 3), dtype="f")},
+            str(source / "inputs.safetensors"),
+        )
+        args.append(source)
+    main(args)
+    summary = _result(capsys.readouterr().out)["summary"]
+    assert summary["input_kind"] == (
+        "supplied router inputs" if supplied else "raw embedding rows"
+    )
+    report = json.loads((output / "report.json").read_text())
+    assert (
+        summary["layers"][0]["target"]["relative_shift"]
+        == report["layers"][0]["target"]["relative_shift"]
+    )
+
+
+def test_rejections(root, tmp_path):
+    output = tmp_path / "out"
+    options = json.dumps({"kind": "scan", "count": 2})
+    identity = Checkpoint(root).identity
+    for args in (
+        [root, output, "wrong", options],
+        [root, root / "out", identity, options],
+        [root, tmp_path, identity, options],
+        [root, output, identity, options, tmp_path],
+        [root, output, identity, '{"kind":"scan","command":"x"}'],
+    ):
+        with pytest.raises(ValueError):
+            main(args)
+    assert not output.exists() and not (root / "out").exists()
+
+
+def test_contextual_summary(root, tmp_path, monkeypatch, capsys):
+    def evaluate(model, output):
+        assert model == root
+        output.mkdir()
+        report = {
+            "questions": ["private"],
+            "scores": {"target": {"correct": 1, "logits": [1]}},
+            "edits": {
+                "target": {"before": 1, "after": 0, "set_changes": 1, "last_changes": 0}
+            },
+        }
+        (output / "report.json").write_text(json.dumps(report))
+
+    monkeypatch.setitem(
+        sys.modules, "weightlab.swift_prefill", SimpleNamespace(evaluate=evaluate)
+    )
+    main([root, tmp_path / "out", Checkpoint(root).identity, '{"kind":"contextual"}'])
+    assert _result(capsys.readouterr().out)["summary"]["correct"] == {"target": 1}

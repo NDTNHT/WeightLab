@@ -66,6 +66,22 @@ def _pearson(x, y):
     return float(np.clip(a @ b, -1, 1))
 
 
+def _loo_r2(x, y):
+    """Leave one item out of a linear drift fit and compare to training-fold means."""
+    n = len(x)
+    if n < 4 or np.ptp(x) == 0 or np.ptp(y) == 0:
+        return None
+    # Center and scale before using the linear model's deleted-residual identity.
+    a, _ = _unit(x - x.mean())
+    b, _ = _unit(y - y.mean())
+    remaining = 1 - 1 / n - a**2
+    if np.any(remaining <= 1e-12):
+        # The omitted point supplies essentially all predictor variation.
+        return None
+    residual = (b - a * (a @ b)) / remaining
+    return float(1 - (residual @ residual) * ((n - 1) / n) ** 2)
+
+
 def _drift(x, y, delta):
     a, u = _unit(x)
     b, v = _unit(y)
@@ -79,6 +95,8 @@ def _drift(x, y, delta):
         "mean_l2": float(distance.mean()),
         "cosine_distance_margin_delta_r": _pearson(drift, delta[valid]),
         "l2_margin_delta_r": _pearson(distance, delta),
+        "cosine_distance_margin_delta_loo_r2": _loo_r2(drift, delta[valid]),
+        "l2_margin_delta_loo_r2": _loo_r2(distance, delta),
     }
 
 
@@ -112,7 +130,12 @@ def _invariance(blocks, x, y, delta, transformation):
         "layers": [
             {"block": block, **_drift(a, b, delta)} for block, a, b in zip(blocks, x, y)
         ],
-        "interpretation": "Equivalent prompts need not have identical states. Correlations are descriptive, not causal.",
+        "interpretation": (
+            "Equivalent prompts need not have identical states. Positive LOO R² "
+            "means linear drift predictions beat training-fold means on held-out items. "
+            "This requires at least four independent items and variation in each fit. "
+            "Associations do not establish causality."
+        ),
     }
 
 
@@ -199,6 +222,17 @@ def _check_affine(width, count, norm_weight, norm_bias, head_bias):
         raise ValueError("Head bias must match the candidate count")
 
 
+def _lead_counts(margins, prior):
+    leading = margins > 0
+    return {
+        "leading": int(leading.sum()),
+        "gained_since_previous": None
+        if prior is None
+        else int((leading & ~prior).sum()),
+        "lost_since_previous": None if prior is None else int((~leading & prior).sum()),
+    }
+
+
 def _layerwise(
     blocks,
     x,
@@ -215,6 +249,7 @@ def _layerwise(
     lens = head, normalization, epsilon, norm_weight, norm_bias, head_bias
     layers = []
     previous = None
+    prior_clean = prior_variant = None
     for block, a, b in zip(blocks, x, y):
         base = _margin(a, i, *lens)
         changed = _margin(b, j, *lens)
@@ -231,16 +266,24 @@ def _layerwise(
                 else gap - previous,
                 "lost_lead": int(np.sum((base > 0) & (changed <= 0))),
                 "gained_lead": int(np.sum((base <= 0) & (changed > 0))),
+                "clean_leads": _lead_counts(base, prior_clean),
+                "variant_leads": _lead_counts(changed, prior_variant),
                 **_drift(a, b, delta),
             }
         )
         previous = gap
+        prior_clean, prior_variant = base > 0, changed > 0
     return {
         "pairs": len(i),
         "normalization": normalization,
         "epsilon": epsilon,
         "layers": layers,
-        "interpretation": "Intermediate logit-lens margins are not calibrated predictions. Layer differences do not establish causality.",
+        "interpretation": (
+            "Intermediate logit-lens margins are not calibrated predictions. "
+            "Lead transitions compare each condition to its previous sampled block. "
+            "A tie counts as no lead. Drift statistics use the current block's "
+            "margin delta. Layer differences do not establish causality."
+        ),
     }
 
 

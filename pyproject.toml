@@ -18,6 +18,10 @@ dependencies = [
 weightlab = "weightlab.server:main"
 weightlab-run = "weightlab.runner:main"
 weightlab-scan = "weightlab.expert_scan:main"
+weightlab-functional = "weightlab.functional:main"
+weightlab-contextual = "weightlab.contextual:main"
+weightlab-confirm = "weightlab.confirm:main"
+weightlab-reliability = "weightlab.reliability:main"
 
 [build-system]
 requires = ["hatchling>=1.27"]
@@ -30,7 +34,7 @@ packages = ["weightlab"]
 "skills/neural-weight-analysis" = "weightlab/skills/neural-weight-analysis"
 
 [tool.hatch.build.targets.sdist]
-include = ["/weightlab", "/skills", "/tests", "/README.md", "/CONTRIBUTING.md", "/uv.lock"]
+include = ["/weightlab", "/skills", "/tests", "/scripts/check_mcp_jobs.py", "/README.md", "/CONTRIBUTING.md", "/uv.lock"]
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.11"]

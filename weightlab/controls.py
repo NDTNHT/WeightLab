@@ -34,13 +34,17 @@ def _compare(target, outcomes, controls):
         raise ValueError("Provide one outcome for each generated control ID")
     scores = np.array(list(outcomes.values()))
     tail = int(np.sum(scores >= target))
+    lower = int(np.sum(scores <= target))
     return {
         "target_outcome": target,
         "control_mean": float(scores.mean()),
         "target_minus_mean": float(target - scores.mean()),
         "control_p05_p50_p95": np.quantile(scores, [0.05, 0.5, 0.95]).tolist(),
         "at_least_target": tail,
+        "at_most_target": lower,
         "ties": int(np.sum(scores == target)),
+        "empirical_lower_tail": lower / len(scores),
+        "plus_one_lower_tail": (lower + 1) / (len(scores) + 1),
         "empirical_upper_tail": tail / len(scores),
         "plus_one_upper_tail": (tail + 1) / (len(scores) + 1),
         "interpretation": "Higher is better. Descriptive comparison, not a calibrated significance test.",
@@ -67,8 +71,14 @@ def random_control_distribution(
     ]
     | None = None,
     experiment_id: Identifier | None = None,
+    activation_abs_tolerance: Annotated[
+        float, Field(strict=True, ge=0, allow_inf_nan=False)
+    ]
+    | None = None,
 ) -> dict[str, object]:
-    """Sample seeded, rank- and norm-matched edits to one decoded slice. Optional calibration input rows minimize mean output disturbance mismatch. Set evaluation_context to identify the dataset and metric. Return the experiment_id with external higher-is-better scores keyed by control ID; no inference or writes."""
+    """Sample seeded, rank- and norm-matched edits to one decoded slice. Optional calibration input rows minimize mean output disturbance mismatch. Set activation_abs_tolerance to require an absolute bound on the difference in mean L2 disturbance. Set evaluation_context to identify the dataset and metric. Return the experiment_id with external higher-is-better scores keyed by control ID; no inference or writes."""
+    if activation_abs_tolerance is not None and inputs is None:
+        raise ValueError("activation_abs_tolerance requires calibration inputs")
     if (target_outcome is None) != (control_outcomes is None):
         raise ValueError("Supply target_outcome and control_outcomes together")
     if control_outcomes is not None and experiment_id is None:
@@ -158,6 +168,14 @@ def random_control_distribution(
             raise ValueError(
                 f"No distinct rank/norm match for control {index}; increase candidates or precision"
             )
+        if (
+            activation_abs_tolerance is not None
+            and best[0][0] > activation_abs_tolerance
+        ):
+            raise ValueError(
+                f"Control {index} exceeds activation_abs_tolerance "
+                f"(best absolute error {best[0][0]:.6g}); increase candidates or tolerance"
+            )
         seen.add(best[1]["id"])
         controls.append(best[1])
     settings = {
@@ -171,6 +189,9 @@ def random_control_distribution(
         "norm_tolerance": norm_tolerance,
         "encoding": encoding,
     }
+    # Keep prior experiment IDs replayable when matching is best-effort.
+    if activation_abs_tolerance is not None:
+        settings["activation_abs_tolerance"] = activation_abs_tolerance
     target_id = digest(edited, wide=True)
     expected_id = _fingerprint(
         {

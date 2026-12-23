@@ -13,3 +13,16 @@ The example has accuracy 2/3 but agreement 1/3. Agreement compares every unorder
 - **structured**: JSON text, depth ≤16. Object key order is ignored, array order matters, booleans differ from numbers. Duplicate keys and nonfinite numbers are invalid.
 - **execution**: send only results from a trusted external isolated verifier as JSON text, e.g. `{"isolated":true,"exit_code":0,"stdout":"42"}`. Compare successful stdout exactly to the plain expected string. WeightLab runs no code and cannot authenticate the isolation claim. Never trust model-generated attestations.
 - **ordering**: JSON text arrays of distinct IDs. Require exact expected order unless `before` pairs are supplied, e.g. `[["mix","bake"]]`. Then accept any permutation satisfying every pair; the expected order must be one such witness. Different valid orders still disagree.
+- **constraint** accepts a JSON assignment string with exactly the variables in `domains`. Declare up to 64 variables with 1–64 string or integer choices each. Up to 128 rules may compare variables for equality or inequality. Ordered comparisons (`<`, `<=`, `>`, `>=`) require integer domains. The expected assignment must satisfy all rules.
+
+In this example both variants are correct. They use different assignments, so pair agreement is zero. Add the object to `items`.
+
+```jsonc
+{
+  "item_id": "schedule", "kind": "constraint",
+  "domains": {"start":[1,2], "end":[2,3]},
+  "constraints": [{"left":"start","op":"<","right":"end"}],
+  "expected": "{\"start\":1,\"end\":2}",
+  "variants": {"clean":"{\"start\":1,\"end\":2}", "rewrite":"{\"start\":2,\"end\":3}"}
+}
+```

@@ -78,6 +78,18 @@ def test_no_first_position_tie_bias():
     json.dumps(r, allow_nan=False)
 
 
+def test_signed_shift_is_oriented_by_correct_position():
+    first = variant(scores=(2, 0))
+    last = variant("yx", scores=(1, 0))
+    for variants in [(first, last), (last, first)]:
+        contrast = analyze(*variants)["contrasts"]["reorder_only"]
+        assert contrast["correct_last_pairs"] == 1
+        assert contrast["margin_last_minus_nonlast"]["mean"] == -3
+    relabel = analyze(first, variant(labels="DA"))["contrasts"]["relabel_only"]
+    assert relabel["correct_last_pairs"] == 0
+    assert relabel["margin_last_minus_nonlast"] is None
+
+
 @pytest.mark.parametrize(
     "bad",
     [
@@ -108,6 +120,13 @@ def test_hidden_regression_and_boundary():
     assert r["by_baseline"]["low_incorrect"]["n"] == 2
     assert r["by_baseline"]["high_incorrect"]["improved"] == 1
     assert r["by_baseline"]["low_correct"]["regressed"] == 1
+    assert r["by_baseline"]["high_correct"]["edited_counts"]["low_correct"] == 1
+    assert r["by_baseline"]["low_incorrect"]["edited_counts"] == {
+        "high_correct": 1,
+        "high_incorrect": 0,
+        "low_correct": 0,
+        "low_incorrect": 1,
+    }
     assert r["worst_declines"][0]["item"] == "0"
     with pytest.raises(ValueError):
         decision_boundary_sensitivity(pairs * 2)

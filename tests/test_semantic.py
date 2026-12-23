@@ -130,6 +130,47 @@ def test_orderings_must_be_permutations_and_respect_edges():
         score([row("ordering", a, b, before=[["a", "c"], ["c", "a"]])])
 
 
+def test_assignment_constraints_allow_multiple_solutions():
+    valid = '{"x":1,"y":2,"a":"blue","b":"red"}'
+    options = {
+        "domains": {
+            "x": [1, 2],
+            "y": [2, 3],
+            "a": ["red", "blue"],
+            "b": ["red", "blue"],
+        },
+        "constraints": [
+            {"left": "x", "op": "<", "right": "y"},
+            {"left": "a", "op": "!=", "right": "b"},
+        ],
+    }
+    result = score(
+        [
+            row(
+                "constraint",
+                valid,
+                valid,
+                '{"x":2,"y":3,"b":"blue","a":"red"}',
+                valid.replace("blue", "red"),
+                valid.replace("1", "2"),
+                valid.replace("1", "0"),
+                valid.replace("1", "true"),
+                "{}",
+                **options,
+            )
+        ]
+    )
+    assert result["mean_item_accuracy"] == 2 / 7
+    assert result["mean_pair_agreement"] == 0
+    assert result["invalid_count"] == 1
+    with pytest.raises(ValueError, match="Expected assignment"):
+        score([row("constraint", "{}", valid, **options)])
+    for name in ["missing", "a"]:
+        options["constraints"][0]["left"] = name
+        with pytest.raises(ValueError):
+            score([row("constraint", valid, valid, **options)])
+
+
 def test_bounds_and_ids():
     item = row("numeric", "0", "1")
     for items in [

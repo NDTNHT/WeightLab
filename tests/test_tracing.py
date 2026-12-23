@@ -107,3 +107,32 @@ def test_invalid_trace(kwargs):
 def test_no_margin_broadcasting():
     with pytest.raises(ValueError, match="one final"):
         representation_invariance([1], ["a"], [[[1]]], [[[2]]], [1], [1, 2], "rename")
+
+
+def test_held_out_predictions():
+    def score(distances, deltas):
+        states = [[[1 + d] for d in distances]]
+        return representation_invariance(
+            [4], list("abcd"), [[[1]] * 4], states, [0] * 4, deltas, "neutral clause"
+        )["layers"][0]["l2_margin_delta_loo_r2"]
+
+    assert score([0, 1, 2, 3], [3, 1, -1, -3]) == pytest.approx(1)
+    assert score([0, 1, 2, 3], [1, -1, -1, 1]) < 0
+    assert score([0, 0, 0, 1], [1, 2, 3, 4]) is None
+    assert score([0, 1, 2, 3], [1] * 4) is None
+
+
+def test_lead_transitions_within_conditions():
+    first, last = trace(clean=[[[1, 1]], [[3, 1]]])["layers"]
+    assert first["clean_leads"]["leading"] == 0
+    assert first["variant_leads"]["lost_since_previous"] is None
+    assert last["clean_leads"] == {
+        "leading": 1,
+        "gained_since_previous": 1,
+        "lost_since_previous": 0,
+    }
+    assert last["variant_leads"] == {
+        "leading": 0,
+        "gained_since_previous": 0,
+        "lost_since_previous": 1,
+    }

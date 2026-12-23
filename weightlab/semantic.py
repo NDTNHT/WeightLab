@@ -12,7 +12,18 @@ from pydantic import BaseModel, ConfigDict, Field, validate_call
 
 Name = Annotated[str, Field(strict=True, min_length=1, max_length=96, pattern=r"\S")]
 Text = Annotated[str, Field(strict=True, max_length=4096)]
-Kind = Literal["numeric", "expression", "fact", "structured", "execution", "ordering"]
+Kind = Literal[
+    "numeric", "expression", "fact", "structured", "execution", "ordering", "constraint"
+]
+
+
+class Constraint(BaseModel):
+    """Compare two variable names in a finite-domain assignment."""
+
+    model_config = ConfigDict(extra="forbid")
+    left: Name
+    op: Literal["==", "!=", "<", "<=", ">", ">="]
+    right: Name
 
 
 class SemanticItem(BaseModel):
@@ -23,6 +34,17 @@ class SemanticItem(BaseModel):
     variants: Annotated[dict[Name, Text], Field(min_length=1, max_length=32)]
     aliases: Annotated[list[Text], Field(max_length=16)] = []
     before: Annotated[list[tuple[Name, Name]], Field(max_length=128)] = []
+    domains: Annotated[
+        dict[
+            Name,
+            Annotated[
+                list[Name | Annotated[int, Field(strict=True, ge=-(2**53), le=2**53)]],
+                Field(min_length=1, max_length=64),
+            ],
+        ],
+        Field(max_length=64),
+    ] = {}
+    constraints: Annotated[list[Constraint], Field(max_length=128)] = []
     abs_tol: Annotated[float, Field(strict=True, ge=0, le=1e30)] = 0.0
     rel_tol: Annotated[float, Field(strict=True, ge=0, lt=1)] = 0.0
 
@@ -128,11 +150,49 @@ def _fact(text):
     return value
 
 
+def _assignment_grader(item):
+    if not item.domains:
+        raise ValueError("Assignment requires finite domains")
+    domains = {k: set(values) for k, values in item.domains.items()}
+    ops = {
+        "==": operator.eq,
+        "!=": operator.ne,
+        "<": operator.lt,
+        "<=": operator.le,
+        ">": operator.gt,
+        ">=": operator.ge,
+    }
+    for rule in item.constraints:
+        if rule.left not in domains or rule.right not in domains:
+            raise ValueError("Unknown constraint variable")
+        if rule.op not in ("==", "!=") and any(
+            isinstance(v, str) for v in domains[rule.left] | domains[rule.right]
+        ):
+            raise ValueError("Ordered comparisons require integer domains")
+
+    def grade(text):
+        value = _json(text)
+        if not isinstance(value, dict) or not all(
+            isinstance(v, (str, Fraction)) for v in value.values()
+        ):
+            raise ValueError("Expected a JSON assignment of strings or numbers")
+        return value, (
+            value.keys() == domains.keys()
+            and all(v in domains[k] for k, v in value.items())
+            and all(ops[r.op](value[r.left], value[r.right]) for r in item.constraints)
+        )
+
+    if not grade(item.expected)[1]:
+        raise ValueError("Expected assignment must satisfy all domains and constraints")
+    return grade
+
+
 def _grader(item):
     kind = item.kind
     if (
         (item.aliases and kind != "fact")
         or (item.before and kind != "ordering")
+        or ((item.domains or item.constraints) and kind != "constraint")
         or ((item.abs_tol or item.rel_tol) and kind not in ("numeric", "expression"))
     ):
         raise ValueError("Inapplicable grading options")
@@ -157,6 +217,8 @@ def _grader(item):
             value = _fact(text)
             return (target, True) if value in accepted else (value, False)
 
+    elif kind == "constraint":
+        grade = _assignment_grader(item)
     elif kind == "ordering":
         target = _order(item.expected)
         edges = item.before or list(pairwise(target))

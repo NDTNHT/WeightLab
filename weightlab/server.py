@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -55,9 +56,18 @@ def _provenance(checkpoint, selector, values, *, raw=False, lab=None):
     return result
 
 
-def build(lab: Lab, captures=None, *, evaluation=False):
+def build(lab: Lab, captures=None, *, evaluation=False, jobs=None):
+    @asynccontextmanager
+    async def lifespan(_server):
+        try:
+            yield {}
+        finally:
+            if jobs is not None:
+                jobs.close()
+
     server = FastMCP(
         "weightlab",
+        lifespan=lifespan,
         instructions=(
             "Analyze raw neural weights for the user's stated objective. Start with checkpoint_summary "
             "and tensor_inventory. Use inspect_region for exact stored bytes on any axis and "
@@ -470,6 +480,8 @@ def build(lab: Lab, captures=None, *, evaluation=False):
             semantic.semantic_answer_consistency,
         ):
             server.add_tool(tool, annotations=READ)
+    if jobs is not None:
+        jobs.register(server, READ)
     return server
 
 
@@ -486,7 +498,19 @@ def main():
     parser.add_argument(
         "--db", type=Path, default=Path.home() / ".weightlab" / "experiments.sqlite3"
     )
+    parser.add_argument(
+        "--jobs-dir",
+        type=Path,
+        help="Enable local experiment jobs under this private directory",
+    )
+    parser.add_argument(
+        "--gpu-jobs",
+        action="store_true",
+        help="Also enable fixed Swift CUDA studies (requires --jobs-dir)",
+    )
     args = parser.parse_args()
+    if args.gpu_jobs and args.jobs_dir is None:
+        parser.error("--gpu-jobs requires --jobs-dir")
     for root in (args.checkpoint, args.reference, args.captures):
         if root and args.db.resolve().is_relative_to(root.resolve()):
             parser.error(
@@ -497,11 +521,18 @@ def main():
         args.db,
         Checkpoint(args.reference) if args.reference else None,
     )
-    build(
-        lab,
-        Checkpoint(args.captures) if args.captures else None,
-        evaluation=args.evaluation,
-    ).run(transport="stdio")
+    captures = Checkpoint(args.captures) if args.captures else None
+    jobs = None
+    if args.jobs_dir is not None:
+        from .jobs import Jobs
+
+        jobs = Jobs(
+            lab.models["base"],
+            args.jobs_dir,
+            gpu=args.gpu_jobs,
+            protected=(args.reference, args.captures),
+        )
+    build(lab, captures, evaluation=args.evaluation, jobs=jobs).run(transport="stdio")
 
 
 if __name__ == "__main__":

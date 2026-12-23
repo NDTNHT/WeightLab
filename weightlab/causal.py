@@ -1,5 +1,6 @@
 """Matched semantic margins from externally executed interventions."""
 
+from itertools import combinations
 from typing import Annotated
 
 import numpy as np
@@ -70,6 +71,9 @@ def counterfactual_patch(
     n = int(eligible.sum())
     gap = float((clean[eligible] - base[eligible]).sum())
     restored = int((eligible & (patch > 0)).sum())
+    control_restored = int((eligible & (ctrl > 0)).sum())
+    both = int((eligible & (patch > 0) & (ctrl > 0)).sum())
+    identity_flip = None if identity is None else (base > 0) != (identity > 0)
     return {
         "target": target,
         "split": split,
@@ -84,13 +88,65 @@ def counterfactual_patch(
         "eligible": n,
         "restored": restored,
         "restoration_rate": restored / n if n else None,
-        "control_restored": int((eligible & (ctrl > 0)).sum()),
-        "restored_only_by_patch": int((eligible & (patch > 0) & (ctrl <= 0)).sum()),
+        "control_restored": control_restored,
+        "control_restoration_rate": control_restored / n if n else None,
+        "restored_only_by_patch": restored - both,
+        "restored_only_by_control": control_restored - both,
+        "restored_by_both": both,
+        "restored_by_neither": n - restored - control_restored + both,
+        "net_restoration_rate": (restored - control_restored) / n if n else None,
+        "eligible_patch_vs_control": _effect(ctrl[eligible], patch[eligible])
+        if n
+        else None,
+        "identity_decision_flips": None
+        if identity_flip is None
+        else int(identity_flip.sum()),
+        "restored_with_identity_flip": None
+        if identity_flip is None
+        else int((eligible & (patch > 0) & identity_flip).sum()),
         "gap_fraction_recovered": float((patch[eligible] - base[eligible]).sum()) / gap
         if gap > 1e-12 * n
         else None,
         "interpretation": "Descriptive; exclude donor leakage and identity drift. Recovery does not establish a unique mechanism.",
     }
+
+
+def _matched_conditions(groups):
+    """Keep changes in routing coverage separate from changes in usefulness."""
+    indexed = {name: {r.item: r for r in rows} for name, rows in groups.items()}
+    reports = []
+    for left, right in combinations(sorted(indexed), 2):
+        a, b = indexed[left], indexed[right]
+        common = sorted(a.keys() & b.keys())
+        if not common:
+            continue
+        both = [k for k in common if a[k].selected and b[k].selected]
+        report = {
+            "first": left,
+            "second": right,
+            "matched_items": len(common),
+            "routed_both": len(both),
+            "routed_first_only": sum(a[k].selected for k in common) - len(both),
+            "routed_second_only": sum(b[k].selected for k in common) - len(both),
+            "effects": {},
+        }
+        if both:
+            for edit in ("weakened", "strengthened", "control"):
+                # Positive always means that the intact expert helped relative
+                # to the specified counterfactual, including stronger output.
+                x, y = (
+                    np.array([g[k].baseline - getattr(g[k], edit) for k in both])
+                    for g in (a, b)
+                )
+                report["effects"]["baseline_minus_" + edit] = {
+                    "mean_first": float(x.mean()),
+                    "mean_second": float(y.mean()),
+                    "mean_change": float((y - x).mean()),
+                    "helpful_to_harmful": int(((x > 0) & (y < 0)).sum()),
+                    "harmful_to_helpful": int(((x < 0) & (y > 0)).sum()),
+                }
+        reports.append(report)
+    return reports
 
 
 @validate_call
@@ -141,5 +197,6 @@ def expert_causal_contribution(
         "weak_factor": weak_factor,
         "strong_factor": strong_factor,
         "conditions": reports,
+        "matched_conditions": _matched_conditions(groups),
         "interpretation": "Descriptive routed effects; check unselected drift and routing changes. Small effects need not mean redundancy.",
     }
