@@ -102,6 +102,46 @@ class Tensor:
     nbytes: int
 
 
+def decoder_depth(config, tensors):
+    """Resolve the text decoder only. Do not count vision or prediction heads."""
+    text = config.get("text_config", config)
+    if not isinstance(text, dict):
+        raise TypeError("Invalid text decoder configuration")
+    declared = [
+        text[k]
+        for k in ("num_hidden_layers", "n_layer", "num_layers", "n_layers")
+        if k in text
+    ]
+    if any(type(v) is not int or v <= 0 or v != declared[0] for v in declared):
+        raise ValueError("Invalid or conflicting decoder depth")
+    # Match anchored stacks, never a generic layer number from an auxiliary tensor.
+    stacks = {}
+    for name in tensors:
+        match = _DECODER_TENSOR.match(name)
+        if match:
+            stacks.setdefault(match[1], set()).add(int(match[2]))
+    if "text_config" in config and "model.language_model.layers" in stacks:
+        stacks = {"model.language_model.layers": stacks["model.language_model.layers"]}
+    if len(stacks) > 1:
+        raise ValueError("Ambiguous text decoder stacks")
+    if not stacks:
+        if declared:
+            return declared[0]
+        raise ValueError("No text decoder depth available")
+    indices = next(iter(stacks.values()))
+    depth = len(indices)
+    if min(indices) != 0 or max(indices) != depth - 1:
+        raise ValueError("Decoder tensor indices must be contiguous from zero")
+    if declared and declared[0] != depth:
+        raise ValueError("Configured depth disagrees with decoder tensor indices")
+    return depth
+
+
+_DECODER_TENSOR = re.compile(
+    r"^(model[.]language_model[.]layers|language_model[.](?:model[.])?layers|model[.]layers|model[.]decoder[.]layers|transformer[.]h|layers)[.]([0-9]{1,9})[.]"
+)
+
+
 class Checkpoint:
     def __init__(self, root: Path):
         # Windows may deny final-path queries on readable directories. Verify
@@ -164,7 +204,13 @@ class Checkpoint:
         for tensor in self.tensors.values():
             dtype_elements[tensor.dtype] += math.prod(tensor.shape)
             dtype_bytes[tensor.dtype] += tensor.nbytes
+        # A partial checkpoint can still be inspected even when replay is unavailable.
+        try:
+            depth = decoder_depth(self.config, self.tensors)
+        except (TypeError, ValueError):
+            depth = None
         self._summary = {
+            "decoder_blocks": depth,
             "identity": self.identity,
             "identity_scope": "metadata, shard names, sizes, mtimes and headers only",
             "model_type": text.get("model_type"),

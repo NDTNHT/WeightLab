@@ -74,7 +74,7 @@ def trial(shards, c, rope, head, tok, rows, plans, screen):
     parity = {}
     counts = []
     selected = []
-    for i in range(40):
+    for i in range(c.num_hidden_layers):
         layer = shards.layer(c, i)
         old = states["baseline"]
         baseline, x, picks = forward(layer, rope, old, ids, i in (8, 13, 35))
