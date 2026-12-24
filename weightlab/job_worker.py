@@ -1,4 +1,4 @@
-"""One trusted experiment per process. Only aggregate measurements go to stdout."""
+"""One experiment per process. Return summaries and bounded intervention rows."""
 
 import json
 import sys
@@ -8,7 +8,17 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from .intervention_plan import PLANS
 from .limits import MAX_EXPERTS, MAX_PROBE_ROWS, MAX_REPLAY_LAYERS
+
+PLAN_BYTES = 8 << 20
+ROW_BYTES = 2 << 20
+JOB_BYTES = 32 << 20
+
+
+def _intervention_plan(options):
+    model = PLANS[options["kind"]]
+    return model.model_validate({k: v for k, v in options.items() if k != "kind"})
 
 
 class _Options(BaseModel):
@@ -91,6 +101,9 @@ def parse_options(options: dict) -> dict:
     if not valid:
         raise ValueError("Expected job options with a kind")
     kind = options["kind"]
+    if kind in PLANS:
+        plan = _intervention_plan(options)
+        return {"kind": kind, **plan.model_dump(exclude_none=True)}
     if kind == "block_replay":
         from .block_replay import ReplayPlan
 
@@ -251,13 +264,42 @@ def _run(root, output, captures, kind, **settings):
     return _forward(kind, root, output, **settings)
 
 
+def _intervene(cp, output, options):
+    from .intervention_engine import evaluate
+
+    count = size = 0
+
+    def emit(row):
+        nonlocal count, size
+        if not isinstance(row, dict):
+            raise TypeError("Expected an experiment result object")
+        payload = json.dumps(row, allow_nan=False, separators=(",", ":"))
+        size += len(payload)
+        if len(payload) > ROW_BYTES or size > JOB_BYTES:
+            raise ValueError(
+                "Answer data too large. Split the dataset or reduce max_new_tokens"
+            )
+        print("ROW " + payload, flush=True)
+        count += 1
+
+    plan = _intervention_plan(options)
+    plan.preflight(cp)
+    summary = evaluate(cp, output, options["kind"], plan, emit)
+    return summary, count
+
+
 def main(argv=None):
     from .checkpoint import Checkpoint
 
     args = sys.argv[1:] if argv is None else argv
     if len(args) not in (4, 5):
         raise ValueError("Expected ROOT OUTPUT CHECKPOINT_ID OPTIONS_JSON [CAPTURES]")
-    options = parse_options(json.loads(args[3]))
+    source = args[3]
+    if source == "-":
+        source = sys.stdin.read(PLAN_BYTES + 1)
+        if len(source) > PLAN_BYTES:
+            raise ValueError("Intervention plan exceeds input limit")
+    options = parse_options(json.loads(source))
     kind = options["kind"]
     captures = None
     if len(args) == 5:
@@ -275,10 +317,15 @@ def main(argv=None):
     ):
         raise ValueError("Choose a fresh output directory outside inputs")
     print("Checking checkpoint", flush=True)
-    if Checkpoint(root).identity != args[2]:
+    cp = Checkpoint(root)
+    if cp.identity != args[2]:
         raise ValueError("Checkpoint identity mismatch")
     print(f"Running {kind}", flush=True)
-    summary = _run(root, output, captures, **options)
+    result = {"kind": kind}
+    if kind in PLANS:
+        summary, result["total"] = _intervene(cp, output, options)
+    else:
+        summary = _run(root, output, captures, **options)
     if Checkpoint(root).identity != args[2]:
         raise ValueError("Checkpoint changed during job")
     artifacts = sorted(
@@ -286,7 +333,7 @@ def main(argv=None):
         for path in output.rglob("*")
         if path.is_file() and path.resolve() == path
     )
-    result = {"kind": kind, "summary": summary, "artifacts": artifacts}
+    result.update(summary=summary, artifacts=artifacts)
     line = "RESULT " + json.dumps(result, allow_nan=False, separators=(",", ":"))
     if len(line.encode()) > 12000:
         raise ValueError("Worker result exceeds size limit")

@@ -1,8 +1,11 @@
 import asyncio
+import io
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -90,7 +93,7 @@ def test_tool_suite(tmp_path, transport):
             "rank_candidates",
             "paired_evaluation",
         }
-        assert len(names) == 47
+        assert len(names) == 50
         assert names >= optional
 
         assert (await invoke("checkpoint_summary"))["tensors"] == 4
@@ -276,6 +279,9 @@ def test_tool_suite(tmp_path, transport):
             "job_cancel",
             "job_list",
             "block_replay",
+            "activation_patch_replay",
+            "generate_with_interventions",
+            "execution_invariance_test",
         }
         return patch
 
@@ -305,6 +311,9 @@ def test_tool_suite(tmp_path, transport):
             "job_start",
             "job_cancel",
             "block_replay",
+            "activation_patch_replay",
+            "generate_with_interventions",
+            "execution_invariance_test",
         }
 
         async def call(name, kwargs):
@@ -379,3 +388,65 @@ def test_switch_targets(tmp_path):
         assert not (tmp_path / "db").exists()
 
     asyncio.run(check())
+
+
+@pytest.mark.parametrize("exit_code,total", [(0, 2), (1, 2), (0, 3)])
+def test_intervention_transport(tmp_path, monkeypatch, exit_code, total):
+    from weightlab import jobs
+
+    kind = "generate_with_interventions"
+    prompt = "私の質問" * 5000
+    answer = "đáp án" * 4000
+    rows = [{"answer": answer}, {"answer": "second"}]
+    stdout = "".join("ROW " + json.dumps(row) + "\n" for row in rows)
+    stdout += (
+        "RESULT " + json.dumps({"kind": kind, "total": total, "artifacts": []}) + "\n"
+    )
+    received = []
+
+    class Input(io.StringIO):
+        def close(self):
+            if not self.closed:
+                received.append(json.loads(self.getvalue()))
+            super().close()
+
+    def launch(args, **opts):
+        assert args[-1] == "-" and opts["stdin"] == subprocess.PIPE
+        return SimpleNamespace(
+            stdin=Input(),
+            stdout=io.StringIO(stdout),
+            wait=lambda: exit_code,
+            returncode=exit_code,
+            poll=lambda: exit_code,
+        )
+
+    cp = SimpleNamespace(path=tmp_path / "model", identity="test")
+    manager = jobs.Jobs(tmp_path / "private")
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    monkeypatch.setattr(
+        manager, "_capability", lambda *args: {"supported": True, "required": []}
+    )
+    monkeypatch.setattr(jobs.PLANS[kind], "preflight", lambda self, cp: None)
+    started = manager.start(cp, kind, {"prompt": prompt})
+    uid = started["job_id"]
+    assert started["output"] is None and "prompt" not in started["options"]
+    with manager.lock:
+        active = manager.active
+    if active:
+        active[2].join(timeout=10)
+    assert received[0]["prompt"] == prompt
+    record = manager.status(uid)
+    assert not manager.directory.exists()
+    assert "result" not in manager.listing()["jobs"][0]
+    if exit_code or total != len(rows):
+        assert record["status"] == "failed"
+        assert "result" not in record and not manager.answers
+        return
+    assert record["result"]["rows"] == rows[:1]
+    assert record["result"]["next_offset"] == 1
+    assert manager.status(uid, offset=1)["result"]["next_offset"] is None
+    assert manager.status(uid, limit=2)["result"]["rows"] == rows
+    with pytest.raises(ValueError):
+        manager.status(uid, offset=-1)
+    manager._evict_oldest()
+    assert not manager.answers and manager.retained_bytes == 0
