@@ -243,7 +243,7 @@ def test_one_stdio_session(tiny, tmp_path):
         async with stdio_client(params) as streams, ClientSession(*streams) as client:
             await client.initialize()
             names = [tool.name for tool in (await client.list_tools()).tools]
-            assert len(set(names)) == 47
+            assert len(set(names)) == 50
             print("tools", names)
 
             async def call(path, name, **kw):

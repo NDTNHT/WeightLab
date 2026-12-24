@@ -31,6 +31,7 @@ from . import (
 from .block_replay import ReplayPlan
 from .checkpoint import Checkpoint
 from .experiments import Edit, Lab, Limits, Matrix, digest
+from .intervention_plan import GenerationPlan, InvariancePlan, PatchPlan
 from .jobs import Jobs
 from .precision import Decode, Positive, Precision
 from .storage import Region, Selection, compare_storage
@@ -729,6 +730,9 @@ def build(*, db=None, jobs_dir=None):
             "confirm",
             "reliability",
             "block_replay",
+            "activation_patch_replay",
+            "generate_with_interventions",
+            "execution_invariance_test",
         ],
         options: dict | None = None,
         capture_job_id: str | None = None,
@@ -741,8 +745,27 @@ def build(*, db=None, jobs_dir=None):
         """Run paired decoder replay as a background job. Poll job_status with the returned job_id."""
         return start(lab, "block_replay", plan.model_dump(exclude_none=True))
 
-    def check_job(job_id, target_path):
-        record = jobs.status(job_id)
+    @targeted(action, execution=True)
+    def activation_patch_replay(lab, plan: PatchPlan) -> dict[str, object]:
+        """Patch token activations between prompts. Poll job_status for generated answers and control runs."""
+        return start(lab, "activation_patch_replay", plan.model_dump(exclude_none=True))
+
+    @targeted(action, execution=True)
+    def generate_with_interventions(lab, plan: GenerationPlan) -> dict[str, object]:
+        """Run full-vocabulary greedy generation with optional temporary edits. Poll job_status for answers, IDs and margins."""
+        return start(
+            lab, "generate_with_interventions", plan.model_dump(exclude_none=True)
+        )
+
+    @targeted(action, execution=True)
+    def execution_invariance_test(lab, plan: InvariancePlan) -> dict[str, object]:
+        """Check batch, suffix, identity and intervention isolation. Poll job_status for numerical divergences."""
+        return start(
+            lab, "execution_invariance_test", plan.model_dump(exclude_none=True)
+        )
+
+    def check_job(job_id, target_path, **page):
+        record = jobs.status(job_id, **page)
         if target_path is not None and (
             record["target_path"] != str(Path(target_path).expanduser().resolve())
             or record["checkpoint"] != Checkpoint(target_path).identity
@@ -751,9 +774,14 @@ def build(*, db=None, jobs_dir=None):
         return record
 
     @server.tool(annotations=READ)
-    def job_status(job_id: str, target_path: str | None = None) -> dict[str, object]:
-        """Look up a session job by ID. Optionally verify the target."""
-        return check_job(job_id, target_path)
+    def job_status(
+        job_id: str,
+        target_path: str | None = None,
+        offset: Annotated[int, Field(ge=0)] = 0,
+        limit: Annotated[int, Field(ge=1, le=32)] = 1,
+    ) -> dict[str, object]:
+        """Poll a session job. For completed intervention jobs, read result.rows and follow result.next_offset until null."""
+        return check_job(job_id, target_path, offset=offset, limit=limit)
 
     @server.tool(annotations=action)
     def job_cancel(job_id: str, target_path: str | None = None) -> dict[str, object]:

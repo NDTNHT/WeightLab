@@ -175,7 +175,7 @@ For another stdio client, use the virtual environment's Python executable as the
 
 ## Tool guide
 
-All 47 tools are discoverable before opening any weights. Support for a particular operation depends on its inputs. Each guide includes request examples and checks for interpreting the results.
+All 50 tools are discoverable before opening any weights. Support for a particular operation depends on its inputs. Each guide includes request examples and checks for interpreting the results.
 
 | Question | Start with | Guide |
 | --- | --- | --- |
@@ -234,6 +234,49 @@ Continue with inspection or other supported measurements on the same connection.
 - **Forward execution.** Use a local floating-point causal LM directory with its configuration and tokenizer. Install compatible PyTorch and Transformers dependencies for the worker. WeightLab identifies adapters from model structure and metadata. The generic Transformers adapter loads the full model on one device with local files only and remote code disabled. Reserve memory for activations and logits. The Swift streamed adapter handles compatible Qwen4 MoE layouts with per-layer embeddings. It checks shard shapes and streams decoder blocks. Both adapters require suitable tokenization for the requested probe.
 - **Study design.** `contextual` measures paired edits and records intermediate inputs. `confirm` screens interventions before held-out testing. `reliability` examines answer permutations, calibration and prediction consistency. Generic studies edit decoder residual updates. The streamed adapter edits router rows. Only real router inputs are suitable for `functional` replay via `capture_job_id`.
 - **Lifecycle.** Keep the session open. Poll `job_status` with the returned `job_id`, use `job_list` to inspect recent work and `job_cancel` to stop a run. Reports and captures can persist on disk. Discard incomplete artifacts from cancelled or failed jobs.
+
+### Generate and test interventions
+
+Call `activation_patch_replay` with the following arguments on a compatible floating-point Qwen4 MoE checkpoint. Block, stream and token indices start at zero.
+
+```json
+{
+  "target_path": "/data/qwen4",
+  "plan": {
+    "operation": "activation_patch_replay",
+    "recipient": "(7 * 2) - 1 + 5",
+    "donor": "(6 * 5) - 4 + 7",
+    "block": 9,
+    "stream": 2,
+    "component": "residual_stream",
+    "position": "closing_parenthesis",
+    "intervention": "replace",
+    "controls": ["identity", "random_norm", "reverse"],
+    "evaluation": "full_generation",
+    "persistent": false
+  }
+}
+```
+
+The engine replays the complete prefix at each greedy step with fixed right padding. It uses raw prompts without adding chat templates or special tokens. The default limit is 32 generated tokens or EOS. Set `evaluation` to `next_token` for one step. Reserve width for the longest prompt plus all but the last generated token. Increase `WEIGHTLAB_OPTIONS.max_length` within model limits when necessary. Streamed inference reloads blocks for each forward and can be expensive.
+
+Use a token index, a negative offset from the end, `last`, or `closing_parenthesis` (token containing the final closing parenthesis). Override `donor_position` for unaligned prompts. Select one residual stream or omit `stream` for the full block output. Attention selects the attention module output. Streamed Qwen4 also supports the aggregate routed expert output, shared expert before gating, and post-update recurrent state before the query read in linear attention. Recurrent experiments use the sequential FP32 kernel in every condition.
+
+For multiple sites, put site objects in `interventions` and omit top-level site fields. Each site can replace, suppress to zero or interpolate with `strength` from 0 to 1. Optional `basis` rows span the subspace for the edit. Identity copies the current activation, random_norm uses a seeded random direction scaled to the measured edit norm before dtype rounding, and reverse swaps recipient and donor. For multiple pairs use `dataset` containing recipient and donor objects.
+
+Call `generate_with_interventions` for baseline generation or combined edits. Use a single `prompt`, a list of `prompts`, or a `dataset` of objects containing prompt and optional donor. Weight edits use the same bounds and parameter names as block replay.
+
+```json
+{"target_path":"/data/gpt2","plan":{"prompts":["two plus five","six plus one"],"batch_size":2,"max_new_tokens":8,"interventions":[{"block":0,"component":"attention","intervention":"suppress"}],"weights":[{"block":1,"tensor":"mlp.c_proj.weight","operation":"scale","value":0.9}]}}
+```
+
+Call `execution_invariance_test` to compare batch order, neighboring prompts, an independently tokenized suffix, identity, isolation of the untouched row and restoration. By default it suppresses the last prompt position at block 0. Check each first divergent block and the maximum absolute hidden and logit differences. A zero intervention cannot establish isolation. Tolerances default to zero. Choose tolerances before running the study.
+
+```json
+{"target_path":"/data/gpt2","plan":{"prompt":"two plus five","neighbor":"six","suffix":" plus one","atol":0.000001}}
+```
+
+Poll `job_status` and read `result.rows`. Follow `result.next_offset` until null, with a limit of 1–32 rows per call. Each run reports generated text, token IDs, top-one minus runner-up logit margins and first-step edits. The decision count includes all runs. Grade semantic correctness separately. Nonpersistent results live only in the server session, subject to eviction after 32 jobs or 64 MiB. Limits are 8 MiB per plan, 2 MiB per row or page and 32 MiB per job. Setting `persistent` to true writes answers.jsonl and report.json including the plan. Discard incomplete files after cancellation or failure.
 
 ### Replay a decoder block
 

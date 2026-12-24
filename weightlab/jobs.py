@@ -9,7 +9,16 @@ from pathlib import Path
 from threading import Lock, Thread
 from uuid import uuid4
 
-from .job_worker import PROBES, _Study, parse_options, study_fields
+from .intervention_plan import PLANS
+from .job_worker import (
+    JOB_BYTES,
+    PLAN_BYTES,
+    PROBES,
+    ROW_BYTES,
+    _Study,
+    parse_options,
+    study_fields,
+)
 
 KINDS = {
     "router": "Phase 3: single main router on embeddings, not inference",
@@ -19,12 +28,17 @@ KINDS = {
     "confirm": "Phase 6: decoder sweep and held-out confirmation (long running)",
     "reliability": "Phase 7: answer rotations, calibration, direct answers and layer interventions",
     "block_replay": "Temporarily edit one text decoder block. Replay all later blocks and compare A-D scores. Use a relative parameter name or operation=residual.",
+    "activation_patch_replay": "Patch donor activations into recipient prompts at selected blocks, token positions and streams. Compare generated answers and controls.",
+    "generate_with_interventions": "Greedily decode custom prompts over the full vocabulary with optional temporary activation and weight edits.",
+    "execution_invariance_test": "Compare independent executions and locate the first divergent decoder block.",
 }
-FORWARD = {"contextual", "confirm", "reliability", "block_replay"}
+FORWARD = {"contextual", "confirm", "reliability", "block_replay", *PLANS}
 LIMIT = 32
+SESSION_BYTES = 64 << 20
 
 
 def _worker(cp, output, settings, capture):
+    private = settings.get("kind") in PLANS
     args = [
         sys.executable,
         "-B",
@@ -34,14 +48,14 @@ def _worker(cp, output, settings, capture):
         str(cp.path),
         str(output),
         cp.identity,
-        json.dumps(settings, allow_nan=False),
+        "-" if private else json.dumps(settings, allow_nan=False),
     ]
     if capture is not None:
         args.append(str(capture))
     return subprocess.Popen(
         args,
         cwd=Path(__file__).resolve().parent.parent,
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.PIPE if private else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         env={
@@ -81,6 +95,13 @@ class Jobs:
         self.closed = False
         self.active = None
         self.records = {}
+        self.answers = {}
+        self.retained_bytes = 0
+
+    def _evict_oldest(self):
+        uid = next(iter(self.records))
+        del self.records[uid]
+        self.retained_bytes -= sum(map(len, self.answers.pop(uid, ())))
 
     def _capability(self, cp, kind):
         entry = {"description": KINDS[kind], "defaults": {}, "required": []}
@@ -98,7 +119,36 @@ class Jobs:
                     entry["required"] = entry["options"]["required"]
                 backend, stack, depth = adapter(cp)
                 entry.update(backend=backend, stack=stack, decoder_blocks=depth)
-                if kind != "block_replay":
+                if kind in PLANS:
+                    schema = PLANS[kind].model_json_schema()
+                    entry.update(
+                        options=schema,
+                        required=schema.get("required", []),
+                        block_range=[0, depth - 1],
+                        result_paging="job_status offset and limit, one row by default",
+                        stream_count=cp.config.get("text_config", cp.config).get(
+                            "hc_count", 4
+                        )
+                        if backend == "qwen4_stream"
+                        else 1,
+                        components=["residual_stream", "attention"]
+                        + (
+                            ["shared_expert", "routed_expert", "recurrent_state"]
+                            if backend == "qwen4_stream"
+                            else []
+                        ),
+                        positions=[
+                            "zero-based prompt token index",
+                            "last",
+                            "closing_parenthesis",
+                        ],
+                        limits={
+                            "plan_bytes": PLAN_BYTES,
+                            "row_bytes": ROW_BYTES,
+                            "job_bytes": JOB_BYTES,
+                        },
+                    )
+                elif kind != "block_replay":
                     fields = study_fields(kind, backend)
                     schema = _Study.model_json_schema()["properties"]
                     entry["options"] = {k: schema[k] for k in sorted(fields)}
@@ -180,7 +230,8 @@ class Jobs:
             "checkpoint": cp.identity,
             "concurrency": 1,
             "retained_jobs": LIMIT,
-            "scope": "One server session. Fixed programs only. Output persists locally.",
+            "retained_answer_bytes": SESSION_BYTES,
+            "scope": "One server session. Oldest jobs expire at the count or answer byte limit. Intervention reports persist locally only when requested.",
         }
 
     def _get(self, job_id):
@@ -209,9 +260,18 @@ class Jobs:
             return unsupported(
                 "Supply explicit experiment parameters: " + ", ".join(missing), *missing
             )
+        payload = None
+        persist = True
         try:
             settings = parse_options({"kind": kind, **options})
-            if kind == "block_replay":
+            if kind in PLANS:
+                plan = PLANS[kind].model_validate(options)
+                plan.preflight(cp)
+                persist = plan.persistent
+                payload = json.dumps(settings, allow_nan=False, separators=(",", ":"))
+                if len(payload) > PLAN_BYTES:
+                    raise ValueError("Intervention plan too large. Split the dataset")
+            elif kind == "block_replay":
                 from .block_replay import ReplayPlan
 
                 ReplayPlan.model_validate(options).preflight(cp)
@@ -260,7 +320,8 @@ class Jobs:
                     raise ValueError("Missing or redirected captures")
             if self.directory.resolve() != self.directory:
                 raise ValueError("Jobs directory changed")
-            self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if persist:
+                self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
             uid = uuid4().hex
             path = self.directory / uid
             proc = _worker(cp, path, settings, capture)
@@ -271,12 +332,14 @@ class Jobs:
                 "status": "running",
                 "progress": "Starting",
                 "started": time.time(),
-                "output": str(path),
+                "output": str(path) if persist else None,
                 "checkpoint": cp.identity,
-                "options": settings,
+                "options": settings if payload is None else {"persistent": persist},
                 "capture_job_id": capture_job_id,
             }
-            thread = Thread(target=self._watch, args=(proc, record), daemon=True)
+            thread = Thread(
+                target=self._watch, args=(proc, record, payload), daemon=True
+            )
             self.active = (proc, record, thread)
             self.records[uid] = record
             try:
@@ -287,24 +350,59 @@ class Jobs:
                 self.active = None
                 raise
             if len(self.records) > LIMIT:
-                del self.records[next(iter(self.records))]
+                self._evict_oldest()
             return record.copy()
 
-    def _watch(self, proc, record):
+    def _watch(self, proc, record, payload):
+        private = payload is not None
+        rows = []
+        size = 0
         result = None
         failure = None
         last = "Worker exited without a result"
         try:
+            if private:
+                with proc.stdin as destination:
+                    destination.write(payload)
             with proc.stdout as pipe:
-                for raw in iter(lambda: pipe.readline(16384), ""):
+                bound = ROW_BYTES + 6 if private else 16384
+                for raw in iter(lambda: pipe.readline(bound), ""):
+                    if len(raw) == bound and private:
+                        raise ValueError("Oversized worker response")
                     line = raw.strip()
-                    if line.startswith("RESULT "):
+                    if private and line.startswith("ROW "):
+                        row = line[4:].encode("ascii")
+                        size += len(row)
+                        if (
+                            result is not None
+                            or len(row) > ROW_BYTES
+                            or size > JOB_BYTES
+                            or len(rows) >= 65536
+                        ):
+                            raise ValueError("Invalid answer data")
+                        decoded = json.loads(row)
+                        if not isinstance(decoded, dict):
+                            raise TypeError("Expected an answer object")
+                        json.dumps(decoded, allow_nan=False)
+                        rows.append(row)
+                        with self.lock:
+                            record["progress"] = f"Processed {len(rows)} rows"
+                    elif line.startswith("RESULT "):
                         data = json.loads(line[7:])
                         json.dumps(data, allow_nan=False)
                         if (
                             not isinstance(data, dict)
                             or not isinstance(data.get("artifacts"), list)
                             or data.get("kind") != record["kind"]
+                            or result is not None
+                            or (
+                                private
+                                and (
+                                    not rows
+                                    or data.get("total") != len(rows)
+                                    or len(line) > 12000
+                                )
+                            )
                         ):
                             raise ValueError("Invalid result")
                         result = data
@@ -314,13 +412,14 @@ class Jobs:
                             not isinstance(data, dict)
                             or not isinstance(data.get("unsupported_reason"), str)
                             or not isinstance(data.get("missing_requirements"), list)
+                            or (private and len(line) > 12000)
                         ):
                             raise ValueError("Invalid failure payload")
                         failure = unsupported(
                             data["unsupported_reason"], *data["missing_requirements"]
                         )
                         last = failure["unsupported_reason"]
-                    elif line:
+                    elif line and not private:
                         last = line[:240]
                         with self.lock:
                             record["progress"] = last
@@ -338,7 +437,12 @@ class Jobs:
         with self.lock:
             if record["status"] == "cancelling":
                 record.update(status="cancelled", progress="Cancelled")
-            elif proc.returncode == 0 and result is not None:
+            elif proc.returncode == 0 and result is not None and failure is None:
+                if private:
+                    while self.retained_bytes + size > SESSION_BYTES:
+                        self._evict_oldest()
+                    self.answers[record["job_id"]] = rows
+                    self.retained_bytes += size
                 record.update(status="completed", result=result, progress="Completed")
             else:
                 record.update(
@@ -350,9 +454,33 @@ class Jobs:
             record.update(finished=time.time(), exit_code=proc.returncode)
             self.active = None
 
-    def status(self, job_id):
+    def status(self, job_id, *, offset=0, limit=1):
+        if (
+            type(offset) is not int
+            or offset < 0
+            or type(limit) is not int
+            or not 1 <= limit <= 32
+        ):
+            raise ValueError("Expected offset >= 0 and limit in [1, 32]")
         with self.lock:
-            return self._get(job_id).copy()
+            record = self._get(job_id).copy()
+            rows = self.answers.get(job_id)
+        if rows is not None:
+            page = []
+            size = 0
+            for row in rows[offset : offset + limit]:
+                size += len(row)
+                if size > ROW_BYTES:
+                    break
+                page.append(json.loads(row))
+            end = offset + len(page)
+            record["result"] = {
+                **record["result"],
+                "rows": page,
+                "offset": offset,
+                "next_offset": end if end < len(rows) else None,
+            }
+        return record
 
     def listing(self):
         with self.lock:

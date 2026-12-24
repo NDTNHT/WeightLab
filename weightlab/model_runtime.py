@@ -33,7 +33,7 @@ def _hidden(args, kwargs):
 
 
 class Runtime:
-    def __init__(self, cp, options):
+    def __init__(self, cp, options, *, require_labels=True):
         self.cp, self.options = cp, options
         _, stack, self.depth = adapter(cp)
         self.device = torch.device(options.device)
@@ -48,7 +48,7 @@ class Runtime:
             if p.is_symlink() or p.resolve().parent != cp.root:
                 raise ValueError("Use a self-contained local checkpoint")
         self.tok = AutoTokenizer.from_pretrained(str(cp.root), **local)
-        self.labels = _labels(self.tok)
+        self.labels = _labels(self.tok) if require_labels else []
         config = AutoConfig.for_model(**cp.config)
         weights = {}
         for filename in sorted({tensor.file for tensor in cp.tensors.values()}):
@@ -82,7 +82,7 @@ class Runtime:
             )
         self.model.eval().to(self.device)
         self.vocab = self.model.get_input_embeddings().weight.size(0)
-        if max(self.labels) >= self.vocab:
+        if self.labels and max(self.labels) >= self.vocab:
             raise ValueError("Answer token outside model vocabulary")
         self.limit = min(
             options.max_length,
