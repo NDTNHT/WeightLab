@@ -161,7 +161,6 @@ def native_greedy(swift, prompt, component=None):
 )
 def test_swift_interventions(swift, component, block, tmp_path):
     from weightlab.intervention_engine import evaluate
-
     from weightlab.intervention_plan import PatchPlan
 
     cp, *_ = swift
