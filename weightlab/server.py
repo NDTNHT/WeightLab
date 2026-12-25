@@ -752,14 +752,14 @@ def build(*, db=None, jobs_dir=None):
 
     @targeted(action, execution=True)
     def generate_with_interventions(lab, plan: GenerationPlan) -> dict[str, object]:
-        """Run full-vocabulary greedy generation with optional temporary edits. Poll job_status for answers, IDs and margins."""
+        """Run greedy decoding with stop IDs, temporary edits or independent weight candidates. Delete zeroes and restores the selection. Poll job_status for answers and comparisons."""
         return start(
             lab, "generate_with_interventions", plan.model_dump(exclude_none=True)
         )
 
     @targeted(action, execution=True)
     def execution_invariance_test(lab, plan: InvariancePlan) -> dict[str, object]:
-        """Check batch, suffix, identity and intervention isolation. Poll job_status for numerical divergences."""
+        """Check physical batch sizes, order, suffix, identity and intervention isolation. Poll job_status for numerical divergences."""
         return start(
             lab, "execution_invariance_test", plan.model_dump(exclude_none=True)
         )

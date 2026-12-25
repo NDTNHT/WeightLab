@@ -7,6 +7,7 @@ from contextlib import contextmanager
 import torch
 
 from .checkpoint import Checkpoint
+from .fingerprints import describe, digest
 from .intervention_plan import InvariancePlan, PatchPlan, Site
 from .intervention_runtime import Batch, Decoder
 
@@ -39,7 +40,7 @@ def greedy(dec, batch, prompts, mode):
     ]
     for step in range(dec.plan.steps):
         batch.begin(mode, step)
-        scores = dec.forward(seqs, batch)
+        scores = dec.generation.mask(dec.forward(seqs, batch), step)
         best = scores.argmax(1, keepdim=True)
         maxima = scores.gather(1, best)
         second = scores.scatter(1, best, -torch.inf).amax(1, keepdim=True)
@@ -49,17 +50,23 @@ def greedy(dec, batch, prompts, mode):
         ):
             if step == 0:
                 run["edits"] = sorted(batch.edits[row], key=lambda e: e["block"])
-            if run["finish_reason"] == "eos":
+            if run["finish_reason"] != "length":
                 continue
             run["token_ids"].append(token)
-            run["margins"].append(gaps[row])
+            run["margins"].append(gaps[row] if second[row].isfinite().item() else None)
             seq.append(token)
-            if token in dec.eos:
-                run["finish_reason"] = "eos"
-        if all(r["finish_reason"] == "eos" for r in runs):
+            if token in dec.eos or token in dec.generation.stop:
+                run["finish_reason"] = "eos" if token in dec.eos else "stop"
+                run["stop_id"] = token
+        if all(r["finish_reason"] != "length" for r in runs):
             break
     for run in runs:
-        run["text"] = dec.tok.decode(run["token_ids"], skip_special_tokens=True)
+        ids = run["token_ids"]
+        if run["finish_reason"] == "stop":
+            ids = ids[:-1]
+        run["text"] = dec.tok.decode(
+            ids, skip_special_tokens=dec.plan.skip_special_tokens
+        )
     return runs
 
 
@@ -70,6 +77,17 @@ def generate(dec):
         for e in plan.examples()
     ]
     dec.set_width(max(len(p[1]) for pair in pairs for p in pair if p) + plan.steps - 1)
+    dec.metadata = describe(dec)
+    key = digest([dec.metadata["execution_fingerprint"], [p[0][1] for p in pairs]])
+    if plan.expected_baseline_fingerprint and plan.expected_baseline_fingerprint != key:
+        raise ValueError(
+            "Incompatible baseline fingerprint: check execution settings, checkpoint and ordered prompts"
+        )
+    dec.metadata["baseline_fingerprint"] = key
+    candidates = getattr(plan, "candidates", [])
+    stats = {c.name: {"changed_rows": 0, "changed_first_tokens": 0} for c in candidates}
+    if candidates:
+        dec.metadata["candidate_metrics"] = stats
     patch = isinstance(plan, PatchPlan)
     need_source = patch or any(s.intervention != "suppress" for s in dec.sites)
     for offset in range(0, len(pairs), plan.batch_size):
@@ -83,6 +101,16 @@ def generate(dec):
             results["donor"] = greedy(dec, batch, donors, "donor")
         if dec.sites or dec.weights:
             results["edited"] = greedy(dec, batch, recipients, "edited")
+        for candidate in candidates:
+            dec.candidate = candidate.name
+            dec.weights = [edit.replay() for edit in candidate.weights]
+            try:
+                results["candidate:" + candidate.name] = greedy(
+                    dec, batch, recipients, "edited"
+                )
+            finally:
+                dec.weights = []
+                dec.candidate = None
         if patch:
             for mode in plan.controls:
                 results[mode] = greedy(
@@ -91,6 +119,16 @@ def generate(dec):
         for i in range(valid):
             runs = {k: r[i] for k, r in results.items()}
             result = {"index": offset + i, "input_ids": recipients[i][1], "runs": runs}
+            for candidate in candidates:
+                run = runs["candidate:" + candidate.name]
+                base = runs["baseline"]["token_ids"]
+                ids = run["token_ids"]
+                run["first_changed_token"] = next(
+                    (j for j, (a, b) in enumerate(zip(base, ids)) if a != b),
+                    min(len(ids), len(base)) if len(ids) != len(base) else None,
+                )
+                stats[candidate.name]["changed_rows"] += int(ids != base)
+                stats[candidate.name]["changed_first_tokens"] += int(ids[0] != base[0])
             if need_source:
                 result["donor_ids"] = donors[i][1]
             if "identity" in runs:
@@ -141,6 +179,7 @@ def invariance(dec):
     if primary[1] == neighbor[1]:
         raise ValueError("Choose a neighboring prompt with different token IDs")
     dec.set_width(max(n + len(suffix[1]), m, len(donor[1]) if donor else 0))
+    dec.metadata = describe(dec)
     pair = (primary, donor)
     batch = Batch(dec, [pair, pair])
 
@@ -153,6 +192,23 @@ def invariance(dec):
     a, b = primary[1], neighbor[1]
     ref = run(a, b, active=[0])
     checks = {}
+    single = Batch(dec, [pair])
+    single.begin("baseline", active=[])
+    trace = {}
+    one = trace, dec.forward([a], single, trace)
+    for size in plan.batch_sizes:
+        if size == 1:
+            continue
+        if size == 2:
+            other = ref
+        else:
+            physical = Batch(dec, [pair] * size)
+            physical.begin("baseline", active=[])
+            trace = {}
+            other = trace, dec.forward([a] + [b] * (size - 1), physical, trace)
+        checks[f"batch_size_1_vs_{size}"] = compare(one, other, 0, 0, n, plan)
+        del other
+    del one, trace
     checks["batch_order"] = compare(ref, run(b, a), 0, 1, n, plan)
     checks["neighbor"] = compare(ref, run(a, a), 0, 0, n, plan)
     checks["suffix"] = compare(
@@ -182,7 +238,7 @@ def invariance(dec):
 
 
 @torch.inference_mode()
-def evaluate(cp, output, kind, plan, emit):
+def evaluate(cp, output, kind, plan, emit, progress=None):
     if plan.operation != kind:
         raise ValueError("Operation disagrees with job kind")
     plan.preflight(cp)
@@ -194,7 +250,7 @@ def evaluate(cp, output, kind, plan, emit):
             update={"interventions": [Site(block=0, intervention="suppress")]}
         )
     with deterministic(plan.seed):
-        dec = Decoder(cp, plan)
+        dec = Decoder(cp, plan, progress)
         rows = [invariance(dec)] if test else generate(dec)
         count = decisions = identities = failures = 0
         if plan.persistent:
@@ -214,6 +270,7 @@ def evaluate(cp, output, kind, plan, emit):
         if Checkpoint(cp.root).identity != cp.identity:
             raise ValueError("Checkpoint changed during intervention")
         summary = {
+            **dec.metadata,
             "backend": dec.backend,
             "device": str(dec.device),
             "checkpoint": cp.identity,

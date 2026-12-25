@@ -84,6 +84,47 @@ def swift(tmp_path_factory):
         torch.set_num_threads(threads)
 
 
+def test_fixed_projections_and_physical_batches(swift, tmp_path):
+    from weightlab.intervention_engine import evaluate
+    from weightlab.intervention_plan import InvariancePlan
+
+    plan = InvariancePlan(
+        prompt=RECIPIENT,
+        neighbor=DONOR,
+        suffix="5",
+        batch_sizes=[1, 2, 3],
+        expert_execution="fixed_64",
+        atol=1e-4,
+    )
+    rows = []
+    summary = evaluate(swift[0], tmp_path / "job", plan.operation, plan, rows.append)
+    assert summary["execution_config"]["expert_execution"] == "fixed_64"
+    assert rows[0]["checks"]["batch_size_1_vs_3"]["passed"]
+
+
+def test_expert_rows_affect_fingerprints(swift, tmp_path):
+    from weightlab.intervention_engine import evaluate
+    from weightlab.intervention_plan import GenerationPlan
+
+    def run(size, expected=None):
+        plan = GenerationPlan(
+            prompt=RECIPIENT,
+            evaluation="next_token",
+            expert_execution=f"fixed_{size}",
+            expected_baseline_fingerprint=expected,
+        )
+        return evaluate(
+            swift[0], tmp_path / "job", plan.operation, plan, lambda row: None
+        )
+
+    small = run(32)
+    large = run(128)
+    assert small["execution_config"]["expert_execution"] == "fixed_32"
+    assert small["execution_fingerprint"] != large["execution_fingerprint"]
+    with pytest.raises(ValueError, match="Incompatible baseline"):
+        run(128, small["baseline_fingerprint"])
+
+
 def test_streamed_logits_against_native(swift):
     import torch
 

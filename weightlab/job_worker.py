@@ -2,6 +2,7 @@
 
 import json
 import sys
+import time
 from pathlib import Path
 from statistics import median
 from typing import Literal
@@ -14,6 +15,7 @@ from .limits import MAX_EXPERTS, MAX_PROBE_ROWS, MAX_REPLAY_LAYERS
 PLAN_BYTES = 8 << 20
 ROW_BYTES = 2 << 20
 JOB_BYTES = 32 << 20
+PROGRESS_BYTES = 512
 
 
 def _intervention_plan(options):
@@ -23,6 +25,36 @@ def _intervention_plan(options):
 
 class _Options(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+
+
+class _Progress(_Options):
+    """Only transmit execution coordinates, never prompt text or token values."""
+
+    mode: str = Field(pattern=r"^[a-z][a-z0-9_]{0,47}$")
+    offset: int = Field(ge=0, lt=2**31)
+    batch_size: int = Field(ge=1, lt=2**31)
+    token: int = Field(ge=1, lt=2**31)
+    tokens: int = Field(ge=1, lt=2**31)
+    block: int = Field(ge=1, lt=2**31)
+    blocks: int = Field(ge=1, lt=2**31)
+    candidate: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_.-]{1,64}$")
+
+    @classmethod
+    def parse_event(cls, event):
+        try:
+            detail = cls.model_validate(event)
+        except ValueError:
+            raise ValueError("Invalid progress coordinates") from None
+        if detail.token > detail.tokens or detail.block > detail.blocks:
+            raise ValueError("Progress exceeds total")
+        return detail
+
+    def label(self):
+        prefix = f"{self.candidate} " if self.candidate else ""
+        return (
+            f"{prefix}{self.mode} at row {self.offset + 1}, "
+            f"token {self.token}/{self.tokens}, block {self.block}/{self.blocks}"
+        )
 
 
 class _Scan(_Options):
@@ -268,6 +300,17 @@ def _intervene(cp, output, options):
     from .intervention_engine import evaluate
 
     count = size = 0
+    last_update = 0.0
+
+    def progress(event):
+        nonlocal last_update
+        now = time.monotonic()
+        # Keep both token boundaries and sample intermediate blocks on fast devices.
+        if event["block"] not in (1, event["blocks"]) and now - last_update < 0.1:
+            return
+        detail = _Progress.parse_event(event)
+        print("PROGRESS " + detail.model_dump_json(exclude_none=True), flush=True)
+        last_update = now
 
     def emit(row):
         nonlocal count, size
@@ -284,7 +327,7 @@ def _intervene(cp, output, options):
 
     plan = _intervention_plan(options)
     plan.preflight(cp)
-    summary = evaluate(cp, output, options["kind"], plan, emit)
+    summary = evaluate(cp, output, options["kind"], plan, emit, progress=progress)
     return summary, count
 
 

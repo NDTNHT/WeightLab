@@ -183,6 +183,39 @@ def test_invariance(fixture, tmp_path):
     )["passed"]
 
 
+def test_expert_row_settings():
+    from weightlab.job_worker import parse_options
+
+    assert GenerationPlan(prompt="x").expert_rows is None
+    for size in (1, 17, 32, 64, 128, 4096):
+        mode = f"fixed_{size}"
+        assert GenerationPlan(prompt="x", expert_execution=mode).expert_rows == size
+        for plan in (
+            GenerationPlan(prompt="x", expert_execution=mode),
+            PatchPlan(recipient="x", donor="y", block=0, expert_execution=mode),
+            InvariancePlan(prompt="x", neighbor="y", suffix="z", expert_execution=mode),
+        ):
+            options = parse_options({"kind": plan.operation, **plan.model_dump()})
+            assert options["expert_execution"] == mode
+    for invalid in (
+        "fixed_0",
+        "fixed_01",
+        "fixed_-1",
+        "fixed_1.5",
+        "fixed_4097",
+        "fixed_",
+        32,
+        True,
+    ):
+        with pytest.raises(ValueError):
+            GenerationPlan(prompt="x", expert_execution=invalid)
+
+
+def test_fixed_requires_streamed_qwen4(fixture):
+    with pytest.raises(ValueError, match="streamed Qwen4"):
+        GenerationPlan(prompt="x", expert_execution="fixed_32").preflight(fixture[0])
+
+
 def test_plan_errors():
     for fields in (
         {"position": True},
@@ -198,6 +231,110 @@ def test_plan_errors():
         GenerationPlan(prompt="x", interventions=[{"block": 1}])
     with pytest.raises(ValueError):
         PatchPlan(recipient="test", donor="ref", block=0, interventions=[{"block": 2}])
+
+
+def test_independent_screen(fixture, tmp_path):
+    from weightlab.intervention_engine import evaluate
+
+    settings = {"prompts": ["two", "six", "five"], "batch_size": 2, "max_new_tokens": 2}
+    base, meta = run(fixture, tmp_path, GenerationPlan(**settings))
+    key = meta["baseline_fingerprint"]
+    target = {"block": 0, "tensor": "mlp.c_proj.weight", "bounds": [[0, 4], [0, 8]]}
+    plan = GenerationPlan(
+        **settings,
+        expected_baseline_fingerprint=key,
+        candidates=[
+            {"name": "remove", "weights": [{**target, "operation": "delete"}]},
+            {"name": "keep", "weights": [{**target, "operation": "scale", "value": 1}]},
+        ],
+    )
+    events = []
+    rows = []
+    summary = evaluate(
+        fixture[0],
+        tmp_path / "job",
+        plan.operation,
+        plan,
+        rows.append,
+        progress=events.append,
+    )
+    assert summary["execution_fingerprint"] == meta["execution_fingerprint"]
+    assert summary["intervention_fingerprint"] != meta["intervention_fingerprint"]
+    assert summary["candidate_metrics"]["keep"]["changed_rows"] == 0
+    assert len(rows) == 3 and any(
+        e.get("candidate") == "remove" and e["block"] == 3 and e["token"] == 2
+        for e in events
+    )
+    for original, row in zip(base, rows, strict=True):
+        runs = row["runs"]
+        assert original["runs"]["baseline"] == runs["baseline"]
+        keep = runs["candidate:keep"]
+        assert keep["margins"] == runs["baseline"]["margins"]
+        edit = runs["candidate:remove"]["edits"][0]
+        assert edit["changed"] == 32
+        assert edit["before_sha256"] != edit["after_sha256"]
+        assert edit["before_sha256"] == keep["edits"][0]["after_sha256"]
+    for change in (
+        {"prompts": ["six", "two", "five"]},
+        {"stop_token_ids": [3]},
+        {"batch_size": 1},
+    ):
+        with pytest.raises(ValueError, match="Incompatible baseline"):
+            run(fixture, tmp_path, plan.model_copy(update=change))
+
+
+def test_stopping_and_activation_hash(fixture, tmp_path):
+    fields = {"prompt": "two", "max_new_tokens": 3}
+    rows, _ = run(fixture, tmp_path, GenerationPlan(**fields))
+    first = rows[0]["runs"]["baseline"]["token_ids"][0]
+    rows, _ = run(
+        fixture,
+        tmp_path,
+        GenerationPlan(**fields, stop_token_ids=[first], eos_token_ids=[]),
+    )
+    stopped = rows[0]["runs"]["baseline"]
+    assert stopped["finish_reason"] == "stop" and stopped["text"] == ""
+    assert stopped["token_ids"] == [first] and stopped["stop_id"] == first
+    (fixture[0].root / "generation_config.json").write_text(
+        json.dumps({"eos_token_id": [first]})
+    )
+    rows, _ = run(fixture, tmp_path, GenerationPlan(**fields))
+    assert rows[0]["runs"]["baseline"]["finish_reason"] == "eos"
+    rows, _ = run(fixture, tmp_path, GenerationPlan(**fields, min_new_tokens=1))
+    assert rows[0]["runs"]["baseline"]["token_ids"][0] != first
+    rows, _ = run(
+        fixture,
+        tmp_path,
+        PatchPlan(recipient="two", donor="six", block=0, evaluation="next_token"),
+    )
+    edit = rows[0]["runs"]["edited"]["edits"][0]
+    assert edit["before_sha256"] != edit["after_sha256"] == edit["source_sha256"]
+
+
+def test_physical_sizes(fixture, tmp_path, monkeypatch):
+    from weightlab.intervention_runtime import Decoder
+
+    seen = set()
+    forward = Decoder.forward
+
+    def record(self, seqs, *args, **kwargs):
+        seen.add((len(seqs), self.width))
+        return forward(self, seqs, *args, **kwargs)
+
+    monkeypatch.setattr(Decoder, "forward", record)
+    rows, summary = run(
+        fixture,
+        tmp_path,
+        InvariancePlan(
+            prompt="two",
+            neighbor="six",
+            suffix="five",
+            batch_sizes=[1, 2, 4],
+            atol=1e-5,
+        ),
+    )
+    assert seen == {(1, 2), (2, 2), (4, 2)}
+    assert rows[0]["checks"]["batch_size_1_vs_4"]["passed"] and summary["passed"]
 
 
 def test_stdio_engine(fixture, tmp_path):
@@ -258,7 +395,24 @@ def test_stdio_engine(fixture, tmp_path):
                 prompts=["two", "five"],
                 max_new_tokens=3,
                 batch_size=2,
+                eos_token_ids=[],
+                candidates=[
+                    {
+                        "name": "ablate",
+                        "weights": [
+                            {
+                                "block": 0,
+                                "tensor": "mlp.c_proj.weight",
+                                "operation": "delete",
+                            }
+                        ],
+                    }
+                ],
             )
+            assert generation["progress_detail"]["candidate"] == "ablate"
+            assert generation["progress_detail"]["token"] == 3
+            assert "ablate" in generation["result"]["summary"]["candidate_metrics"]
+            assert "candidate:ablate" in generation["result"]["rows"][0]["runs"]
             assert generation["result"]["total"] == 2
             page = await call("job_status", job_id=generation["job_id"], offset=1)
             assert page["result"]["rows"][0]["index"] == 1
@@ -268,6 +422,7 @@ def test_stdio_engine(fixture, tmp_path):
                 prompt="two",
                 neighbor="five",
                 suffix="seven",
+                atol=1e-6,
             )
             assert checks["result"]["summary"]["passed"]
             assert not work.exists()

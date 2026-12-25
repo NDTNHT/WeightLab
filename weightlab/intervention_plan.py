@@ -2,10 +2,11 @@
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .adapters import adapter
 from .block_replay import ReplayPlan, check_block
+from .generation_settings import GenerationSettings
 
 Text = Annotated[str, Field(min_length=1, max_length=32768)]
 Position = int | Literal["last", "closing_parenthesis"]
@@ -52,12 +53,22 @@ class Site(Strict):
 class Weight(Strict):
     block: int = Field(ge=0)
     tensor: str
-    operation: Literal["scale", "set", "add"]
-    value: float
+    operation: Literal["scale", "set", "add", "delete"]
+    value: float | None = None
+
+    @model_validator(mode="after")
+    def valid_value(self):
+        if (self.operation == "delete") != (self.value is None):
+            raise ValueError("Omit value only for temporary deletion")
+        return self
+
     bounds: list[list[int]] | None = None
 
     def replay(self):
-        return ReplayPlan.model_validate(self.model_dump())
+        data = self.model_dump()
+        if self.operation == "delete":
+            data.update(operation="set", value=0.0)
+        return ReplayPlan.model_validate(data)
 
 
 class Example(Strict):
@@ -65,7 +76,34 @@ class Example(Strict):
     donor: Text | None = None
 
 
-class Common(Strict):
+class Candidate(Strict):
+    name: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,40}$")
+    weights: list[Weight] = Field(min_length=1, max_length=8)
+
+
+class Common(GenerationSettings, Strict):
+    expert_execution: str = Field(
+        default="native",
+        pattern=r"^(native|fixed_[1-9][0-9]{0,3})$",
+        description="Streamed Qwen4 routed projections use native shapes or fixed_N with 1 to 4096 rows, e.g. fixed_32 or fixed_128.",
+    )
+
+    @field_validator("expert_execution")
+    @classmethod
+    def validate_expert_execution(cls, value):
+        if value != "native" and int(value.removeprefix("fixed_")) > 4096:
+            raise ValueError("Use fixed_N with 1 to 4096 rows")
+        return value
+
+    @property
+    def expert_rows(self) -> int | None:
+        if self.expert_execution == "native":
+            return None
+        return int(self.expert_execution.removeprefix("fixed_"))
+
+    def all_weights(self):
+        return self.weights
+
     persistent: bool = False
     seed: int = Field(default=42, ge=0, lt=2**31)
     pad_to: int | None = Field(default=None, ge=1, le=4096)
@@ -77,6 +115,8 @@ class Common(Strict):
 
     def preflight(self, cp):
         backend, _, depth = adapter(cp)
+        if self.expert_rows is not None and backend != "qwen4_stream":
+            raise ValueError("Fixed expert rows require streamed Qwen4 experts")
         text = cp.config.get("text_config", cp.config)
         streams = text.get("hc_count", 4) if backend == "qwen4_stream" else 1
         for site in self.sites():
@@ -91,11 +131,14 @@ class Common(Strict):
                     raise ValueError(
                         "Recurrent state requires a streamed Qwen4 linear-attention block"
                     )
-        for edit in self.weights:
+        for edit in self.all_weights():
             edit.replay().preflight(cp)
 
 
 class DecodePlan(Common):
+    expected_baseline_fingerprint: str | None = Field(
+        default=None, pattern="^[a-f0-9]{64}$"
+    )
     max_new_tokens: int = Field(default=32, ge=1, le=1024)
     batch_size: int = Field(default=1, ge=1, le=32)
     evaluation: Literal["full_generation", "next_token"] = "full_generation"
@@ -161,6 +204,11 @@ class PatchPlan(DecodePlan):
 
 
 class GenerationPlan(DecodePlan):
+    candidates: list[Candidate] = Field(default_factory=list, max_length=16)
+
+    def all_weights(self):
+        return self.weights + [w for c in self.candidates for w in c.weights]
+
     operation: Literal["generate_with_interventions"] = "generate_with_interventions"
     prompt: Text | None = None
     donor: Text | None = None
@@ -176,6 +224,10 @@ class GenerationPlan(DecodePlan):
 
     @model_validator(mode="after")
     def validate_generation(self):
+        if self.candidates and (self.weights or self.interventions):
+            raise ValueError("Use independent candidates without global edits")
+        if len({c.name for c in self.candidates}) != len(self.candidates):
+            raise ValueError("Duplicate candidate name")
         if sum(
             v is not None for v in (self.prompt, self.prompts, self.dataset)
         ) != 1 or (self.dataset and self.donor):
@@ -190,6 +242,9 @@ class GenerationPlan(DecodePlan):
 
 
 class InvariancePlan(Common):
+    batch_sizes: list[Annotated[int, Field(ge=1, le=32)]] = Field(
+        default_factory=lambda: [1, 2], min_length=2, max_length=8
+    )
     operation: Literal["execution_invariance_test"] = "execution_invariance_test"
     prompt: Text
     neighbor: Text
@@ -200,6 +255,11 @@ class InvariancePlan(Common):
 
     @model_validator(mode="after")
     def valid(self):
+        if (
+            len(set(self.batch_sizes)) != len(self.batch_sizes)
+            or 1 not in self.batch_sizes
+        ):
+            raise ValueError("Include size 1 and distinct larger sizes")
         if self.weights:
             raise ValueError("Use activation sites for single-row isolation")
         if any(s.intervention != "suppress" for s in self.sites()) and not self.donor:

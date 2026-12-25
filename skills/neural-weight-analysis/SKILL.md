@@ -45,6 +45,8 @@ For local hidden states, call `capture_representation_invariance` or `capture_la
 
 Call `job_catalog` for the intended target. Choose parameters from the actual tensor layout and the experimental question. Specify intervention indices, scaling factors and observation layers explicitly. Use `block_replay` with a `plan` or `job_start` with `kind` and `options`. Poll `job_status` by `job_id`. Jobs may write reports and captures. Use them only for requested experiments. Generic contextual studies capture block inputs. Only genuine router inputs are suitable for routed functional replay.
 
+For generation, check `execution_invariance_test` with `batch_sizes: [1,2,4]` at a fixed width. Streamed Qwen4 supports `expert_execution: "fixed_N"` for 1 to 4096 rows per routed projection, for example `fixed_32`, `fixed_64` or `fixed_128`. The default is `native`. Keep generation settings and ordered prompts fixed and pass the previous `baseline_fingerprint` as `expected_baseline_fingerprint` on a repeat. Inspect `progress_detail` and page through `result.rows`. For independent zeroing trials use `generate_with_interventions` with a plan such as `{"prompt":"two","evaluation":"next_token","candidates":[{"name":"remove","weights":[{"block":0,"tensor":"mlp.c_proj.weight","bounds":[[0,4],[0,8]],"operation":"delete"}]}]}` after verifying the tensor and bounds. Review both the baseline and edited answers.
+
 When `supported` is false, inspect `unsupported_reason` and `missing_requirements`. Continue with independent format-only measurements. Do not infer a failed hypothesis from an unavailable experiment.
 
 ## Report the result

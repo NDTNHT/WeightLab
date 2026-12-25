@@ -7,6 +7,9 @@ import torch
 
 from .adapters import adapter
 from .block_replay import temporary_edit
+from .fingerprints import tensor_hash
+from .fixed_experts import install_fixed_experts
+from .generation_settings import resolve_generation
 from .intervention_hooks import install
 from .swift_settings import resolve
 
@@ -149,6 +152,13 @@ class Batch:
                             "position": position,
                             "delta_l2": magnitude,
                             "site": i,
+                            "before_sha256": tensor_hash(x),
+                            "after_sha256": tensor_hash(new),
+                            "source_sha256": tensor_hash(source)
+                            if source is not None
+                            and s.intervention != "suppress"
+                            and self.mode in ("edited", "reverse")
+                            else None,
                         }
                     )
                 if result is tensor:
@@ -162,7 +172,10 @@ class Batch:
 
 
 class Decoder:
-    def __init__(self, cp, plan):
+    def __init__(self, cp, plan, progress=None):
+        self.progress = progress
+        self.candidate = None
+        self.cp = cp
         self.plan = plan
         self.backend, _, self.depth = adapter(cp)
         self.options = resolve(self.depth, self.backend)
@@ -183,7 +196,7 @@ class Decoder:
             self.vocab = self.hf.vocab
             self.streams = 1
             config = self.hf.model.config
-            for w in self.weights:
+            for w in plan.all_weights():
                 target = self.hf.blocks[w.block].get_parameter(w.tensor)
                 if (
                     sum(
@@ -199,7 +212,11 @@ class Decoder:
             from .swift_prefill import LANG, m, setup
 
             self.options = self.options.model_copy(
-                update={"batch_size": getattr(plan, "batch_size", 2)}
+                update={
+                    "batch_size": getattr(
+                        plan, "batch_size", max([2, *getattr(plan, "batch_sizes", [])])
+                    )
+                }
             )
             self.shards, config, self.tok = setup(cp, self.options)
             self.tok.no_padding()
@@ -214,14 +231,11 @@ class Decoder:
                 mixer = m.Qwen4MoeTextGatedResidual(config, use_combine=False)
             self.mixer = self.shards.fill(mixer, LANG + "hyper_connection_mixer.")
             self.head = self.shards.get("lm_head.weight")
-        eos = getattr(config, "eos_token_id", None)
-        if eos is None:
-            eos = getattr(self.tok, "eos_token_id", None)
-        self.eos = set(eos if isinstance(eos, list) else [] if eos is None else [eos])
-        if self.pad is None:
-            self.pad = min(self.eos, default=0)
-        if not 0 <= self.pad < self.vocab:
-            raise ValueError("Invalid padding ID")
+        self.generation = resolve_generation(
+            cp, plan, config, self.tok, self.vocab, self.pad
+        )
+        self.pad = self.generation.pad
+        self.eos = self.generation.eos
 
     def encode(self, text):
         if self.backend == "transformers":
@@ -247,13 +261,41 @@ class Decoder:
             )
 
     def prepare(self, ctx, batch, i, layer, trace):
+        if (rows := self.plan.expert_rows) is not None:
+            install_fixed_experts(ctx, layer, rows)
+        if self.progress:
+
+            def notify(module, args):
+                event = {
+                    "mode": batch.mode,
+                    "offset": batch.offset,
+                    "token": batch.step + 1,
+                    "tokens": getattr(self.plan, "steps", 1),
+                    "block": i + 1,
+                    "blocks": self.depth,
+                    "batch_size": len(batch.positions),
+                }
+                if self.candidate:
+                    event["candidate"] = self.candidate
+                self.progress(event)
+
+            ctx.callback(layer.register_forward_pre_hook(notify).remove)
         if batch.mode == "edited":
             for edit in self.weights:
                 if i == edit.block:
-                    change = ctx.enter_context(temporary_edit(layer, edit))
+                    change = ctx.enter_context(
+                        temporary_edit(layer, edit, fingerprint=batch.step == 0)
+                    )
                     if batch.step == 0:
                         for row in batch.edits:
-                            row.append(dict(block=i, tensor=edit.tensor, **change))
+                            row.append(
+                                dict(
+                                    block=i,
+                                    tensor=edit.tensor,
+                                    bounds=edit.bounds,
+                                    **change,
+                                )
+                            )
         if i in self.components:
             install(
                 ctx,

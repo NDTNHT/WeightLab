@@ -14,7 +14,9 @@ from .job_worker import (
     JOB_BYTES,
     PLAN_BYTES,
     PROBES,
+    PROGRESS_BYTES,
     ROW_BYTES,
+    _Progress,
     _Study,
     parse_options,
     study_fields,
@@ -370,7 +372,20 @@ class Jobs:
                     if len(raw) == bound and private:
                         raise ValueError("Oversized worker response")
                     line = raw.strip()
-                    if private and line.startswith("ROW "):
+                    if private and line.startswith("PROGRESS "):
+                        if (
+                            result is not None
+                            or failure is not None
+                            or len(line) > PROGRESS_BYTES
+                        ):
+                            raise ValueError("Invalid progress frame")
+                        detail = _Progress.parse_event(json.loads(line[9:]))
+                        with self.lock:
+                            record.update(
+                                progress=detail.label(),
+                                progress_detail=detail.model_dump(exclude_none=True),
+                            )
+                    elif private and line.startswith("ROW "):
                         row = line[4:].encode("ascii")
                         size += len(row)
                         if (

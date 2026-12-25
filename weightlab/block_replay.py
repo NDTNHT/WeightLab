@@ -105,7 +105,7 @@ class ReplayPlan(BaseModel):
 
 
 @contextmanager
-def temporary_edit(layer, plan):
+def temporary_edit(layer, plan, *, fingerprint=False):
     """Restore the original values even if the edited forward raises."""
     import torch
 
@@ -128,13 +128,24 @@ def temporary_edit(layer, plan):
             part.copy_(work)
             if not part.isfinite().all():
                 raise ValueError("Nonfinite edited weights")
+            hashes = {}
+            if fingerprint:
+                from .fingerprints import tensor_hash
+
+                hashes = {
+                    "before_sha256": tensor_hash(saved),
+                    "after_sha256": tensor_hash(part),
+                }
             yield {
+                **hashes,
                 "selected": part.numel(),
                 "changed": int((part != saved).sum()),
                 "delta_l2": float((part.float() - saved.float()).norm()),
             }
         finally:
             part.copy_(saved)
+            if fingerprint and not torch.equal(part, saved):
+                raise ValueError("Weight restoration failed")
 
 
 def replay(plan, initial, load, step, ends, *, depth, progress=None):

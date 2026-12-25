@@ -6,7 +6,7 @@ WeightLab gives AI agents a way to inspect raw [SafeTensors](https://huggingface
 
 You can trace a single parameter to its bytes on disk, find the blocks with the largest quantization error, or ask how a change to one expert affects its output on supplied inputs. **Checkpoint files stay read-only.** A saved edit is a recipe that WeightLab can replay against the original weights.
 
-[Quick start](#quick-start) · [Connect Codex](#connect-codex) · [Preview an edit](#preview-an-edit) · [Use your own checkpoint](#use-your-own-checkpoint) · [Tool guide](#tool-guide)
+[Quick start](#quick-start) · [Connect Codex](#connect-codex) · [Preview an edit](#preview-an-edit) · [Use your own checkpoint](#use-your-own-checkpoint) · [Tool guide](#tool-guide) · [Run experiments](#run-experiments-over-mcp)
 
 ## Quick start
 
@@ -100,6 +100,14 @@ Start a new session and invoke `$neural-weight-analysis` by name.
 
 </details>
 
+### Refresh WeightLab after an update
+
+Let active jobs finish and save any results you need before restarting the MCP server. Job IDs and nonpersistent results belong to the connection that started them.
+
+After updating the checkout or installed package, reconnect the WeightLab server in your MCP client. If Codex still shows an older tool list, restart Codex. Check that the server command uses the Python environment containing the updated package.
+
+This version exposes **50 tools**. Look for `activation_patch_replay`, `generate_with_interventions` and `execution_invariance_test`. To verify support for [configurable expert rows](#choose-the-expert-row-count), inspect the input schema for `plan.expert_execution` on any of the three tools. Its description should mention `fixed_N`.
+
 ## Preview an edit
 
 What happens if you reduce the second row of expert 0's gate projection by 2% and round the changed weights to FP16? Send this request to `propose_patch` on the demo.
@@ -184,6 +192,7 @@ All 50 tools are discoverable before opening any weights. Support for a particul
 | Where is quantization error largest? | `quantization_error` | [Quantization](skills/neural-weight-analysis/references/quantization.md) |
 | Did activations, routing or an expert's output change? | `analyze_capture`, `routing_summary`, `expert_replay` | [Functional analysis](skills/neural-weight-analysis/references/functional-analysis.md) |
 | Can I reproduce a proposed change? | `propose_patch`, `verify_patch`, `compare_records` | [Experiments](skills/neural-weight-analysis/references/experiments.md) |
+| Does a temporary edit change the answer? | `execution_invariance_test`, `activation_patch_replay`, `generate_with_interventions` | [Interventions](#generate-and-test-interventions) |
 | Does a change improve outcomes? | `paired_evaluation` | [Interpretation](skills/neural-weight-analysis/references/interpretation.md) |
 
 ### From weights to behavior
@@ -212,7 +221,7 @@ Define the margin as the correct semantic candidate score minus the highest comp
 
 To track a paired evaluation, save the plan before running it. Keep the returned `manifest_id` with the external results. Save one baseline and one edited correctness flag per planned item, then export the report using both record IDs. The two save tools write to the configured SQLite database. Export returns JSON to the client without writing a file. Use `paired_evaluation` instead for an unsaved analysis.
 
-Run model forwards and temporary hooks in your trusted inference process. WeightLab does not load arbitrary model code, run submitted programs or modify the checkpoint. Obtain program results from an independent isolated verifier.
+For custom trials, run model forwards and temporary hooks in your trusted inference process. For the built-in experiments below, WeightLab runs a local worker with remote model code disabled. It leaves checkpoint files unchanged. Obtain program results from an independent isolated verifier.
 
 ## Run experiments over MCP
 
@@ -236,6 +245,50 @@ Continue with inspection or other supported measurements on the same connection.
 - **Lifecycle.** Keep the session open. Poll `job_status` with the returned `job_id`, use `job_list` to inspect recent work and `job_cancel` to stop a run. Reports and captures can persist on disk. Discard incomplete artifacts from cancelled or failed jobs.
 
 ### Generate and test interventions
+
+| Goal | MCP tool | Where to look in a completed job |
+| --- | --- | --- |
+| Test whether copying an activation changes the answer | `activation_patch_replay` | Compare the edited run with the baseline and controls in `result.rows`. |
+| Generate answers or [screen weight edits](#compare-temporary-deletions) | `generate_with_interventions` | Inspect `result.rows[].runs` and, for candidates, `result.summary.candidate_metrics`. |
+| Check sensitivity to batch size, row order or neighboring prompts | `execution_invariance_test` | Inspect `result.rows[0].checks` for numerical differences. |
+
+Replace the example paths with local checkpoint directories. Each JSON block below contains the arguments for the named tool. Use the returned `job_id` to [follow the run](#track-progress-and-read-results).
+
+#### Choose the expert row count
+
+All three tools default to `"expert_execution": "native"`. For **streamed Qwen4 MoE** checkpoints, set `plan.expert_execution` to `"fixed_N"` with any integer from **1 to 4096** in place of `N`. Examples include `fixed_32`, `fixed_64`, `fixed_96` and `fixed_128`.
+
+| Plan field | What it controls |
+| --- | --- |
+| `expert_execution` | Rows per routed expert projection. With `fixed_96`, 120 tokens routed to one expert run in two calls of 96 rows each. The second call has 24 real rows and 72 padding rows. Padding is discarded. |
+| `batch_size` | Number of prompt rows per physical batch for generation and patch replay. |
+| `batch_sizes` | Physical batch sizes to compare in an invariance test. |
+
+Larger expert row counts can increase memory use and padding work. Other operations can still introduce small numerical differences. Changing the row count also changes the execution fingerprint.
+
+#### Test physical batch sizes
+
+Call `execution_invariance_test` with a neighbor that tokenizes differently from the primary prompt. This example holds the expert row count at 96 and compares the same prompt at batch sizes 1, 2 and 4.
+
+```json
+{
+  "target_path": "/data/qwen4",
+  "plan": {
+    "prompt": "(7 * 2) - 1 + 5",
+    "neighbor": "(6 * 5) - 4 + 7",
+    "suffix": " 5",
+    "expert_execution": "fixed_96",
+    "batch_sizes": [1, 2, 4],
+    "atol": 0.000001
+  }
+}
+```
+
+The default `batch_sizes` is `[1, 2]`. Supply 2–8 distinct sizes from 1 through 32, including 1. The test holds sequence width constant and fills additional rows with the neighbor. Compare `batch_size_1_vs_2` and `batch_size_1_vs_4` in `result.rows[0].checks`. Inspect the first divergent block and maximum absolute hidden-state and logit differences. Tolerances default to zero. Choose them before running the study.
+
+The remaining checks use two rows and cover order, neighboring prompts, an independently tokenized suffix, identity, isolation of the untouched row and restoration. By default the test suppresses the last prompt position at block 0. An edit with zero measured effect cannot establish isolation.
+
+#### Patch activations
 
 Call `activation_patch_replay` with the following arguments on a compatible floating-point Qwen4 MoE checkpoint. Block, stream and token indices start at zero.
 
@@ -264,19 +317,115 @@ Use a token index, a negative offset from the end, `last`, or `closing_parenthes
 
 For multiple sites, put site objects in `interventions` and omit top-level site fields. Each site can replace, suppress to zero or interpolate with `strength` from 0 to 1. Optional `basis` rows span the subspace for the edit. Identity copies the current activation, random_norm uses a seeded random direction scaled to the measured edit norm before dtype rounding, and reverse swaps recipient and donor. For multiple pairs use `dataset` containing recipient and donor objects.
 
-Call `generate_with_interventions` for baseline generation or combined edits. Use a single `prompt`, a list of `prompts`, or a `dataset` of objects containing prompt and optional donor. Weight edits use the same bounds and parameter names as block replay.
+#### Generate with edits and stop IDs
+
+Call `generate_with_interventions` with a single `prompt`, a list of `prompts`, or a `dataset` of objects containing a prompt and optional donor. Omit edits for a baseline alone.
+
+This GPT-2 example combines activation suppression and a temporary weight change. After the first token, a newline (token 198 in the standard GPT-2 tokenizer) can end generation alongside EOS. Verify token IDs and block-relative tensor names against your checkpoint.
 
 ```json
-{"target_path":"/data/gpt2","plan":{"prompts":["two plus five","six plus one"],"batch_size":2,"max_new_tokens":8,"interventions":[{"block":0,"component":"attention","intervention":"suppress"}],"weights":[{"block":1,"tensor":"mlp.c_proj.weight","operation":"scale","value":0.9}]}}
+{
+  "target_path": "/data/gpt2",
+  "plan": {
+    "prompts": [
+      "two plus five",
+      "six plus one"
+    ],
+    "batch_size": 2,
+    "max_new_tokens": 8,
+    "interventions": [
+      {
+        "block": 0,
+        "component": "attention",
+        "intervention": "suppress"
+      }
+    ],
+    "weights": [
+      {
+        "block": 1,
+        "tensor": "mlp.c_proj.weight",
+        "operation": "scale",
+        "value": 0.9
+      }
+    ],
+    "min_new_tokens": 1,
+    "stop_token_ids": [198]
+  }
+}
 ```
 
-Call `execution_invariance_test` to compare batch order, neighboring prompts, an independently tokenized suffix, identity, isolation of the untouched row and restoration. By default it suppresses the last prompt position at block 0. Check each first divergent block and the maximum absolute hidden and logit differences. A zero intervention cannot establish isolation. Tolerances default to zero. Choose tolerances before running the study.
+- Greedy decoding resolves EOS and padding IDs from explicit plan settings, local `generation_config.json`, model configuration and tokenizer defaults, in that order. The plan uses `eos_token_ids` and `pad_token_id`. Sampling settings are ignored.
+- Use `eos_token_ids: []` to disable inherited EOS. Add terminal IDs with `stop_token_ids`. If an ID belongs to both sets, EOS takes precedence. `min_new_tokens` masks both sets during the first steps, and margins reflect that mask.
+- Inspect `finish_reason` for `eos`, `stop` or `length`. Raw `token_ids` include the terminal ID. A custom stop is omitted from decoded text. Set `skip_special_tokens` to false to retain special tokens during decoding.
+
+#### Compare temporary deletions
+
+Use `generate_with_interventions` to evaluate up to 16 uniquely named candidates with 1–8 weight edits each. Omit top-level `weights` and `interventions` in this mode. Each prompt batch runs once unedited. Every candidate starts from the same weights.
+
+The example compares zeroing a slice of a GPT-2 projection with scaling the same slice by 1 as an identity control. Bounds are half-open. For `delete`, omit `value`. WeightLab restores the selected values after the forward pass and leaves checkpoint files and tensor shapes intact.
 
 ```json
-{"target_path":"/data/gpt2","plan":{"prompt":"two plus five","neighbor":"six","suffix":" plus one","atol":0.000001}}
+{
+  "target_path": "/data/gpt2",
+  "plan": {
+    "prompts": [
+      "two",
+      "five"
+    ],
+    "batch_size": 2,
+    "max_new_tokens": 3,
+    "candidates": [
+      {
+        "name": "ablate",
+        "weights": [
+          {
+            "block": 0,
+            "tensor": "mlp.c_proj.weight",
+            "bounds": [[0, 4], [0, 8]],
+            "operation": "delete"
+          }
+        ]
+      },
+      {
+        "name": "identity",
+        "weights": [
+          {
+            "block": 0,
+            "tensor": "mlp.c_proj.weight",
+            "bounds": [[0, 4], [0, 8]],
+            "operation": "scale",
+            "value": 1
+          }
+        ]
+      }
+    ]
+  }
+}
 ```
 
-Poll `job_status` and read `result.rows`. Follow `result.next_offset` until null, with a limit of 1–32 rows per call. Each run reports generated text, token IDs, top-one minus runner-up logit margins and first-step edits. The decision count includes all runs. Grade semantic correctness separately. Nonpersistent results live only in the server session, subject to eviction after 32 jobs or 64 MiB. Limits are 8 MiB per plan, 2 MiB per row or page and 32 MiB per job. Setting `persistent` to true writes answers.jsonl and report.json including the plan. Discard incomplete files after cancellation or failure.
+For each row, compare `runs.baseline` with `runs["candidate:ablate"]` and `runs["candidate:identity"]`. The candidate's `first_changed_token` is a zero-based index or `null` for identical token sequences. In `result.summary.candidate_metrics`, check `changed_rows` and `changed_first_tokens`. An identity control should leave both at zero. Grade answer quality separately.
+
+#### Track progress and read results
+
+1. Poll `job_status` with the returned `job_id`. During execution, `progress_detail` reports the mode, row offset, physical batch size, one-based token and block counters, and candidate name when applicable.
+2. Once the job completes, read `result.summary` and `result.rows`. Pass `result.next_offset` as the next request's `offset` until it is `null`. The `limit` defaults to 1 and accepts 1–32 rows per call.
+3. For generation and patch replay, inspect text, token IDs, top-one minus runner-up logit margins and first-step edits. The decision count includes all runs.
+
+Nonpersistent results stay in the server session, subject to eviction after 32 jobs or 64 MiB. Limits are 8 MiB per plan, 2 MiB per row or page and 32 MiB per job. Setting `persistent` to true writes `answers.jsonl` and `report.json` including the plan. These files can contain prompts and answers. Discard incomplete files after cancellation or failure.
+
+#### Reproduce a run
+
+Check `result.summary.execution_config` for the effective settings, including `expert_execution`. Keep the following fields from `result.summary` with your results.
+
+| Field | What it identifies |
+| --- | --- |
+| `execution_fingerprint` | Execution settings and checkpoint identity. Use `checkpoint_digest` to verify full weight contents separately. |
+| `baseline_fingerprint` | Execution fingerprint and ordered recipient token IDs for generation or patch replay. |
+| `intervention_fingerprint` | Requested edit definitions, including candidate groups. |
+
+For a repeat generation or patch run, copy the previous `baseline_fingerprint` into `plan.expected_baseline_fingerprint`. WeightLab rejects a mismatch before decoding and recomputes the baseline on a match. When comparing different expert row counts, establish a fresh baseline for each size.
+
+First-step edit records include `before_sha256` and `after_sha256` over the selected tensor's dtype, shape and bytes. Donor-based edits also include `source_sha256`.
 
 ### Replay a decoder block
 
